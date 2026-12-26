@@ -3,6 +3,11 @@
 > Complete project document: purpose, constraints, architecture, technical
 > decisions, usage, security and limitations. Read before operating in
 > production.
+>
+> **Notice:** All sample data in this repository (IP addresses, hostnames,
+> serial numbers, VLANs, topologies, screenshots, HTML/TXT reports and site
+> configs) is **100% fictitious** and for demonstration purposes only — it does
+> not represent any real company or production network.
 
 ---
 

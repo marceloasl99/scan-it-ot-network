@@ -9,6 +9,8 @@
 [![FortiGate](https://img.shields.io/badge/target-FortiGate%20CLI-orange)](https://github.com/marceloasl99/scan-it-ot-network)
 [![Read--Only](https://img.shields.io/badge/mode-100%25%20read--only-red)](https://github.com/marceloasl99/scan-it-ot-network)
 
+> **⚠️ Notice — Fictitious / Example Data Only:** All sample data in this repository — including IP addresses, hostnames, serial numbers, VLANs, topologies, screenshots, HTML/TXT reports (`docs/`, `tmp-cve-test/`) and site templates (`sites/EXAMPLE_A/`) — is **100% fictitious and created for demonstration purposes only**. It does not represent any real company, plant or production network.
+
 ## 🎯 Why this project exists
 
 Mapping an industrial site's network is usually a manual, error-prone chore: someone has to SSH into dozens of switches one by one, copy-paste `show` commands, and then redraw the topology by hand in Visio or on a whiteboard. On OT environments that work is even more sensitive — every session must be strictly read-only, auditable, and must not install anything on the machine it runs on (jump hosts are often locked down by policy and monitored by EDR).
