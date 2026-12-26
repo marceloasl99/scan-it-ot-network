@@ -34,7 +34,7 @@ Requirements gathered throughout the project — **all mandatory**:
 |---|---|---|
 | 1 | Cisco switch login is **user + password** | Password asked once via `Read-Host -AsSecureString`, never saved to disk |
 | 2 | **Nothing can be installed** on the Windows Server (jump host) | No module/program installed; uses only native Windows binaries |
-| 3 | **No third-party DLL/binary** (Defender risk) | SSH.NET/Posh-SSH removed; uses only Microsoft `ssh.exe` and `csc.exe` |
+| 3 | **No third-party DLL or unsigned `.exe`** (Defender/ASR/WDAC risk) | SSH.NET/Posh-SSH and `csc.exe` compilation removed; uses only Microsoft-signed `ssh.exe` and `cmd.exe` + static 3-line `SshPassHelper.cmd` |
 | 4 | Everything must be **read-only**, including on Windows | Strict allowlist (`exit` / `show ...`) in code; local `known_hosts` inside the project/site folder (never touches `~/.ssh`); `PubkeyAuthentication=no`; no global env vars changed |
 | 5 | Collection must be **parallel** (4 switches at a time) | Runspace pool with 4 simultaneous workers |
 | 6 | Scripts copied **once** to the machine, **one folder per site** | `sites\<NAME>\config.ps1` per plant; outputs and `known_hosts` inside each folder |
@@ -60,10 +60,9 @@ Collect-Network.ps1  (orchestrator)
   |
   v
 SshHelper.ps1  (SSH functions)
-  |-- native ssh.exe (System32\OpenSSH)
-  |-- AskPass.exe compiled on 1st run by csc.exe (.NET Framework)
-  |     from AskPass.cs (18 lines, open in the repo)
-  |-- authentication: password via SSH_ASKPASS_REQUIRE=force
+  |-- native ssh.exe (System32\OpenSSH) + cmd.exe (System32) - Microsoft Authenticode verified
+  |-- SshPassHelper.cmd (3 lines, static, read-only integrity-verified before use)
+  |-- authentication: password via SSH_ASKPASS_REQUIRE=force (zero .exe compiled)
 ```
 
 ### Alternative flow (individual scripts)
@@ -80,9 +79,10 @@ execution — useful to test a single site in isolation.
 |---|---|
 | `Run-Collection.bat` | Double-click launcher that calls the orchestrator |
 | `Collect-Network.ps1` | Orchestrator: site loop, single login (wiped in `finally`), 4-way parallelism, 1024-IP cap, timeouts, generates HTML in-process |
-| `SshHelper.ps1` | Microsoft signature check (`ssh.exe`/`csc.exe`), IPv4/user/port validation, read-only allowlist, `ConvertFrom-IpRange`, `Initialize-AskPass` (with confirmation), `Invoke-SshCommand` with local `known_hosts` and `PubkeyAuthentication=no` |
-| `AskPass.cs` | Password helper source (18 lines) — single function: print `SN_SSH_PASS` |
-| `AskPass.exe` | **Generated** after confirmation (gitignored); local unsigned executable, compiled by Microsoft `csc.exe` |
+| `SshHelper.ps1` | Microsoft signature check (`ssh.exe`/`cmd.exe`), `SshPassHelper.cmd` integrity check, IPv4/CIDR/user/port validation, strict read-only allowlist, `ConvertFrom-IpRange`, `Invoke-SshCommand` (local `known_hosts`, `PubkeyAuthentication=no`, transient VTY retry) and `Write-InventoryTxtReport` |
+| `SshPassHelper.cmd` | Static 3-line batch helper for `SSH_ASKPASS` — prints `SN_SSH_PASS` using built-in `cmd.exe` commands (no unsigned `.exe`, no `csc.exe`) |
+| `CveAnalyzer.ps1` | 100% pure PowerShell offline CVE matching engine (conservative CPE version matching, zero `.exe`) |
+| `Update-CveDatabase.ps1` | Downloads public NVD, CISA KEV and FIRST EPSS datasets into `.\cve-db\` (data-only JSON/CSV) |
 | `Scan-Switches.ps1` | Individual Step 1: ping + SSH handshake per IP → CSV |
 | `Collect-SwitchInfo.ps1` | Individual Step 2: sequential collection (read-only allowlist) → TXT + in-process HTML |
 | `Generate-NetworkMap.ps1` | Parses the TXT and generates the offline interactive bilingual (**PT-BR / EN**) 2D HTML inside the site folder (`-OutputDir`, `-Lang pt\|en`): hierarchical 2D canvas **without overlap**, **6 themes** (Dark Navy, OLED Black, Graphite Dark Gray, Industrial OT Dark, Light White, Soft Light Gray), cursor-anchored scroll zoom, floating mouse-over tooltip (switch data + ports + VLANs), option to hide the right panel for fullscreen (F11), lateral drag-and-drop, VLAN highlighting, `#topo-data` JSON for Copilot, 11 filterable tabs, and optional offline CVE matching |
@@ -112,28 +112,19 @@ automation.
 | sshpass | Does not exist natively on Windows |
 | SSH key | User only has user/password; cannot install a key on the switches (read-only) |
 
-### Adopted solution: SSH_ASKPASS + compiled helper
+### Adopted solution: SSH_ASKPASS + static integrity-verified `.cmd` helper
 
-OpenSSH supports the `SSH_ASKPASS` mechanism: when a password is needed,
-`ssh.exe` **runs a helper program** that prints the password.
+OpenSSH on Windows (`Win32-OpenSSH`) natively supports `.cmd` scripts in `SSH_ASKPASS`: when a password is needed, `ssh.exe` invokes `cmd.exe /c` on the helper and reads its stdout.
 
-1. `AskPass.cs` — a 18-line C# program whose only function is to print the
-   contents of the `SN_SSH_PASS` environment variable.
-2. On first run, `csc.exe` (the .NET Framework compiler, a **Microsoft binary
-   already present on Windows**) compiles `AskPass.cs` → `AskPass.exe`.
-3. For each call, `Invoke-SshCommand` creates an `ssh.exe` process with
-   environment variables set **only on that process**:
-   - `SSH_ASKPASS` = path to AskPass.exe
-   - `SSH_ASKPASS_REQUIRE` = `force` (forces askpass even with a TTY)
-   - `DISPLAY` = `localhost:0` (dummy, required by OpenSSH)
+1. `SshPassHelper.cmd` — a 3-line batch file (`@echo off`, `setlocal EnableDelayedExpansion`, `echo(!SN_SSH_PASS!`) whose sole function is to output the `SN_SSH_PASS` environment variable safely (preserving special characters `&|<>^%!` and UTF-8).
+2. Before every run, `Get-SshAskPassPath` verifies the Microsoft Authenticode signature of both `ssh.exe` and `cmd.exe`, and verifies in read-only mode that `SshPassHelper.cmd` contains strictly those 3 lines.
+3. Zero compilation (`csc.exe` is never called) and zero unsigned `.exe` files are written to disk — eliminating `MITRE T1027.004` heuristics and running cleanly under Windows Defender, SmartScreen, ASR, AppLocker and WDAC.
+4. For each call, `Invoke-SshCommand` creates an `ssh.exe` process with environment variables set **only on that process**:
+   - `SSH_ASKPASS` = path to `SshPassHelper.cmd`
+   - `SSH_ASKPASS_REQUIRE` = `force`
+   - `DISPLAY` = `localhost:0`
    - `SN_SSH_PASS` = the password
-4. Flags used: `-T`, `StrictHostKeyChecking=accept-new`, `UserKnownHostsFile=<site_folder>\known_hosts`, `GlobalKnownHostsFile=NUL`, `PubkeyAuthentication=no`, `NumberOfPasswordPrompts=1`, `ConnectTimeout=10`, `ServerAliveInterval=15`, `ServerAliveCountMax=2`, `LogLevel=ERROR`, and `--` before `user@ip`.
-5. **Validations before executing:** `Test-MicrosoftSigned` on `ssh.exe` and `csc.exe`; `Test-ValidIpv4` on the IP; `Test-ValidSshUser` on the user (blocks flag injection); port in `1..65535`; `Test-ReadOnlyCommand` on the command (only `exit` or `show ...` without metacharacters).
-6. **Confirmation before compiling:** if `AskPass.exe` does not exist, the script asks for explicit confirmation (`Y/N`) before running `csc.exe` and shows the SHA-256 after compilation (or when reusing an existing `AskPass.exe`).
-
-**Result:** 100% automated user/password authentication, no typing, nothing
-installed, no third-party DLLs. `AskPass.exe` is auditable — its source code
-is in the repository.
+5. Flags used: `-n`, `-T`, `StrictHostKeyChecking=accept-new`, `UserKnownHostsFile=<site_folder>\known_hosts`, `GlobalKnownHostsFile=NUL`, `PubkeyAuthentication=no`, `NumberOfPasswordPrompts=1`, `ConnectTimeout=<sec>`, `ServerAliveInterval=15`, `ServerAliveCountMax=2`, `LogLevel=ERROR`, and `--` before `user@ip`.
 
 ### Known limitation
 
@@ -226,7 +217,7 @@ CLI (SSH or console) and exports the outputs manually. The file covers:
 
 - Does not install anything on Windows or on the switches
 - Does not use third-party DLL/exe (only signature-validated Microsoft
-  binaries + open `AskPass.cs`)
+  binaries + static 3-line `SshPassHelper.cmd`)
 - Does not run any configuration command — the strict allowlist blocks
   anything that is not `exit` or `show ...` without metacharacters
 - Does not touch `%USERPROFILE%\.ssh\known_hosts` (uses a local `known_hosts`
@@ -247,25 +238,20 @@ CLI (SSH or console) and exports the outputs manually. The file covers:
   `show logging`, and in the environment's AAA/RADIUS systems
 - Pings IP ranges (default cap of 1024 IPs) — visible in NetFlow/IDS if present
 - Writes `.txt`/`.csv`/`.html`/`known_hosts` files inside the site folders
-- If `AskPass.exe` does not exist yet (and you confirm `Y`), it calls
-  `csc.exe` to compile a local **unsigned** executable (`AskPass.exe`) inside
-  the project folder
-- `Run-Collection.bat` uses `powershell -ExecutionPolicy Bypass` only for the
-  current process
+- Does **not** compile or drop any `.exe` on disk (uses `SshPassHelper.cmd` via signed `cmd.exe`)
+- `Run-Collection.bat` calls the explicit System32 `powershell.exe` with `-ExecutionPolicy Bypass` only for the current process
 
 **Practical implication:** if there is monitoring (SIEM, EDR, NetFlow), the
 activity **will be logged**. For authorized work, the correct approach is to
 align with the security team/SOC — invisibility is neither possible nor
 desirable.
 
-**About antivirus/EDR (Windows Defender and corporate ones):** **no script
-can guarantee zero alerts** in every EDR environment. In particular, calling
-`csc.exe` via PowerShell to generate an unsigned `.exe` (even from 18
-auditable lines) is a classic EDR heuristic (MITRE T1027.004), just like IP
-scanning followed by SSH authentication. That is why the project requires
-confirmation before compiling, shows the `AskPass.exe` SHA-256 (for
-audit/allowlisting with the SOC) and recommends testing on a small range
-first.
+**About antivirus/EDR (Windows Defender and corporate ones):** the repository
+contains zero unsigned `.exe`/`.dll` files, zero `csc.exe` runtime compilation
+and zero obfuscation (`MpCmdRun.exe` reports zero threats). Still, in
+restrictive corporate EDR environments, IP scanning followed by SSH
+authentication may be logged — testing on a small range first and aligning
+with SecOps is recommended.
 
 ---
 
@@ -320,7 +306,7 @@ FortiGate outputs → ask for a refined 3D diagram with IPs/VLANs/topology.
 |---|---|
 | `SshOk = False` on all | Invalid user/password; `ip ssh` disabled; ACL/firewall on port 22; check `show ip ssh` on the switch |
 | Ping OK but SSH fails | AAA/RADIUS denying auth; user without read privilege |
-| `AskPass.exe does not compile` | `csc.exe` missing — unlikely on Server 2025; check `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` |
+| `SshPassHelper.cmd integrity error` | Do not modify `SshPassHelper.cmd`; restore the original 3-line read-only helper from the repository |
 | `ssh.exe not found` | OpenSSH Client missing — built into Server 2025; check `C:\Windows\System32\OpenSSH\ssh.exe` |
 | Switch partially collected | Commands invalid on that IOS — adjust `$Comandos` in `config.ps1` |
 | Switch "hangs" | Automatic timeout (`$MaxMinPorSwitch`, default 20 min) interrupts and continues |
@@ -340,8 +326,7 @@ FortiGate outputs → ask for a refined 3D diagram with IPs/VLANs/topology.
 - **Parallelism:** `$Paralelismo = 4` at the top of `Collect-Network.ps1`
 - **Timeouts:** `$TimeoutCmd` (30s/command), `$TimeoutConexao` (10s),
   `$MaxMinPorSwitch` (20 min/device)
-- **CIDR range** (`10.0.0.0/24`): not natively supported — expand beforehand
-  or adapt `ConvertFrom-IpRange`
+- **CIDR range** (`10.0.0.0/24`): supported in `$IpInicio` (with `$IpFim = ""`), limited to `/16–/32` and the 1024-IP cap
 
 ---
 
@@ -355,13 +340,8 @@ FortiGate outputs → ask for a refined 3D diagram with IPs/VLANs/topology.
    switches with strict AAA.
 3. **No connection multiplexing** — `ControlMaster` exists in OpenSSH but
    was not implemented (complexity vs. benefit).
-4. **Range only start-IP/end-IP** — no CIDR notation.
-5. **Manual FortiGate** — no automation (user decision).
-6. **2D HTML is semi-finished** — refinement to 3D is done in Copilot.
-7. **`AskPass.exe` is not digitally signed** — depends on the .NET Framework
-   `csc.exe` for first compilation (after user confirmation). Being an
-   unsigned `.exe`, it may require an exception/approval from the security
-   team in environments with AppLocker, WDAC or restrictive EDR.
+4. **Manual FortiGate** — no automation (user decision).
+5. **2D HTML is semi-finished** — refinement to 3D is done in Copilot.
 
 ---
 

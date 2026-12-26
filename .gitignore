@@ -1,8 +1,9 @@
-# Runtime artifact (compiled by csc.exe)
-AskPass.exe
+# Legacy unsigned artifacts (no longer generated or used)
+*.exe
 
 # Local per-site SSH host keys (does not touch ~/.ssh)
 known_hosts
+known_hosts.*.tmp
 
 # Run outputs
 Switches_Alive_*.csv

@@ -1,18 +1,17 @@
 <#
 ================================================================================
- ETAPA 1 - SCAN DE SWITCHES CISCO (PING + LOGIN SSH - USUARIO/SENHA)
+ ETAPA 1 - SCAN DE SWITCHES CISCO (PING + LOGIN SSH - SOMENTE LEITURA)
 ================================================================================
- Objetivo: varrer um range de IPs IPv4, descobrir quais estao vivos e testar se
- o login SSH funciona com usuario + senha (comando 'exit', somente leitura).
+ Objetivo: varrer um range de IPs IPv4 (ou CIDR), descobrir quais estao vivos e
+ testar se o login SSH funciona com usuario + senha (comando 'exit', read-only).
 
  PRE-REQUISITOS:
   - Windows Server 2025 (ou Windows 10/11) com PowerShell 5.1+
   - ssh.exe nativo (System32\OpenSSH) - assinatura Microsoft verificada
-  - SshHelper.ps1 e AskPass.cs na mesma pasta deste script
-  - Usuario SSH valido nos switches (senha pedida 1x na execucao)
+  - SshHelper.ps1 e SshPassHelper.cmd na mesma pasta deste script
 
  RESULTADO:
-  - Switches_Alive_<PLANTA>.csv  -> usado pela Etapa 2 (Collect-SwitchInfo.ps1)
+  - Switches_Alive_<PLANTA>.csv -> usado pela Etapa 2 (Collect-SwitchInfo.ps1)
   - known_hosts local na pasta do projeto (NAO altera ~/.ssh/known_hosts)
 ================================================================================
 #>
@@ -20,21 +19,20 @@
 # ============================ CONFIGURACAO ====================================
 
 # Nome da filial/planta - usado no nome dos arquivos gerados
-$Planta = "MATRIZ"          # <<< PREENCHER
+$Planta    = "MATRIZ"          # <<< PREENCHER
 
-# Range de IPs IPv4 dos switches Cisco a varrer (limite padrao: 1024 IPs)
-$IpInicio  = "192.168.10.1" # <<< PREENCHER (primeiro IP)
-$IpFim     = "192.168.10.50"# <<< PREENCHER (ultimo IP)
+# Range IPv4 dos switches Cisco a varrer (ou CIDR em $IpInicio com $IpFim = "")
+$IpInicio  = "192.168.10.1"    # <<< PREENCHER (primeiro IP ou ex: "192.168.10.0/24")
+$IpFim     = "192.168.10.50"   # <<< PREENCHER (ultimo IP)
 
-# Login SSH (usuario/senha)
-$SshUser   = "seu_usuario"  # <<< PREENCHER
+# Login SSH (deixe vazio ou "seu_usuario" para digitar interativamente na execucao)
+$SshUser   = ""                # <<< OPCIONAL: pre-definir usuario SSH
 $SshPort   = 22
-# A SENHA sera pedida interativamente na execucao (nao fica salva em arquivo)
 
 # Parametros do scan
-$TimeoutPingMs  = 500       # timeout de cada ping em ms (fallback ping.exe)
-$TimeoutSshSeg  = 10        # timeout de conexao SSH em segundos
-$MaxIpsPorScan  = 1024      # trava de seguranca contra ranges muito grandes
+$TimeoutPingMs  = 500          # timeout de cada ping em ms (fallback ping.exe)
+$TimeoutSshSeg  = 10           # timeout de conexao SSH em segundos
+$MaxIpsPorScan  = 1024         # trava de seguranca contra ranges muito grandes
 
 # ============================ FIM DA CONFIGURACAO ==============================
 
@@ -42,43 +40,44 @@ $ErrorActionPreference = "Stop"
 $PastaSaida = $PSScriptRoot
 
 . (Join-Path $PastaSaida 'SshHelper.ps1')
-$PlantaFile = ConvertTo-SafeFileName $Planta
-$ArquivoCsv = Join-Path $PastaSaida "Switches_Alive_$PlantaFile.csv"
-$KnownHosts = Join-Path $PastaSaida "known_hosts"
+$PlantaFile  = ConvertTo-SafeFileName $Planta
+$ArquivoCsv  = Join-Path $PastaSaida "Switches_Alive_$PlantaFile.csv"
+$KnownHosts  = Join-Path $PastaSaida "known_hosts"
 
+if ([string]::IsNullOrWhiteSpace($SshUser) -or $SshUser.Trim() -ieq 'seu_usuario') {
+    $SshUser = (Read-Host "Usuario SSH").Trim()
+}
 if (-not (Test-ValidSshUser $SshUser)) {
     Write-Host "ERRO: '$SshUser' nao e um usuario SSH valido." -ForegroundColor Red
     exit 1
 }
 
-$SshExe     = Get-SshExePath
-$AskPassExe = Initialize-AskPass -WorkDir $PastaSaida
-$ips        = ConvertFrom-IpRange -Inicio $IpInicio -Fim $IpFim -MaxIps $MaxIpsPorScan
+$SshExe      = Get-SshExePath
+$AskPassPath = Get-SshAskPassPath -WorkDir $PastaSaida
+$ips         = ConvertFrom-IpRange -Inicio $IpInicio -Fim $IpFim -MaxIps $MaxIpsPorScan
 
-# Testa ping (ICMP)
 function Test-PingHost([string]$Ip) {
     try {
         return [bool](Test-Connection -ComputerName $Ip -Count 1 -Quiet -ErrorAction Stop)
     } catch {
-        $r = ping -n 1 -w $TimeoutPingMs $Ip | Select-String "TTL="
+        $r = & "$env:WINDIR\System32\PING.EXE" -n 1 -w $TimeoutPingMs $Ip | Select-String -Pattern "TTL="
         return [bool]$r
     }
 }
 
-# Testa login SSH executando 'exit'
 function Test-SshHandshake([string]$Ip, [string]$Pass) {
     try {
         $r = Invoke-SshCommand -Ip $Ip -User $SshUser -Pass $Pass -Port $SshPort `
-             -Command 'exit' -TimeoutSec $TimeoutSshSeg -AskPassExe $AskPassExe `
-             -SshExe $SshExe -KnownHostsPath $KnownHosts
+             -Command 'exit' -TimeoutSec $TimeoutSshSeg -ConnectTimeoutSec $TimeoutSshSeg `
+             -AskPassPath $AskPassPath -SshExe $SshExe -KnownHostsPath $KnownHosts -MaxRetries 0
         if ($r.ExitCode -eq 0) { return @{ SshOk = $true; Detalhe = "login OK" } }
-        return @{ SshOk = $false; Detalhe = "ssh exit $($r.ExitCode): $($r.Output.Trim())" }
+        $det = if ($r.TimedOut) { "timeout SSH (${TimeoutSshSeg}s)" } else { "ssh exit $($r.ExitCode): $($r.Output.Trim())" }
+        return @{ SshOk = $false; Detalhe = $det }
     } catch {
         return @{ SshOk = $false; Detalhe = $_.Exception.Message }
     }
 }
 
-# --- Pede a senha UMA vez ---
 $secPass = Read-Host "Senha SSH de '$SshUser'" -AsSecureString
 $SshPass = $null
 $BSTR = [IntPtr]::Zero
@@ -89,14 +88,15 @@ try {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($BSTR)
     $BSTR = [IntPtr]::Zero
 
+    $rangeDesc = if ($IpFim) { "$IpInicio -> $IpFim" } else { $IpInicio }
     Write-Host ""
-    Write-Host "=== ETAPA 1: SCAN DE SWITCHES - $Planta ===" -ForegroundColor Cyan
-    Write-Host "Range : $IpInicio -> $IpFim ($($ips.Count) IPs)"
+    Write-Host "=== ETAPA 1: SCAN DE SWITCHES (READ-ONLY) - $Planta ===" -ForegroundColor Cyan
+    Write-Host "Range : $rangeDesc ($($ips.Count) IPs)"
     Write-Host "SSH   : $SshUser (porta $SshPort)"
     Write-Host "known_hosts local: $KnownHosts"
     Write-Host ""
 
-    Write-Host "Testando $($ips.Count) IPs..." -ForegroundColor Yellow
+    Write-Host "Testando $($ips.Count) IP(s)..." -ForegroundColor Yellow
 
     $resultados = @(foreach ($ip in $ips) {
         if (Test-PingHost $ip) {
@@ -136,7 +136,7 @@ try {
         Write-Host "Switches aptos para a Etapa 2:" -ForegroundColor Cyan
         $sshOk | ForEach-Object { Write-Host "  - $($_.Ip)" }
         Write-Host ""
-        Write-Host "Proximo passo: edite e rode Collect-SwitchInfo.ps1" -ForegroundColor Yellow
+        Write-Host "Proximo passo: rode Collect-SwitchInfo.ps1" -ForegroundColor Yellow
     } else {
         Write-Host "Nenhum switch respondeu SSH. Verifique:" -ForegroundColor Red
         Write-Host "  - usuario e senha validos"

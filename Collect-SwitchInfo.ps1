@@ -1,20 +1,20 @@
 <#
 ================================================================================
- ETAPA 2 - COLETA DE INFORMACOES DOS SWITCHES CISCO (SSH USUARIO/SENHA)
+ ETAPA 2 - COLETA DE INFORMACOES DOS SWITCHES CISCO (100% SOMENTE LEITURA)
 ================================================================================
  Objetivo: conectar via SSH em cada switch vivo (descoberto na Etapa 1) e
  coletar informacoes somente-leitura via comandos 'show', salvando tudo em
- um unico arquivo .txt organizado por equipamento.
+ um relatorio .txt estruturado com indice executivo + mapa .html interativo.
 
  PRE-REQUISITOS:
   - Ter rodado a Etapa 1 (Scan-Switches.ps1) - este script le o CSV gerado.
   - ssh.exe nativo (System32\OpenSSH) - assinatura Microsoft verificada.
-  - SshHelper.ps1 e AskPass.cs na mesma pasta deste script.
-  - Mesma configuracao (planta, usuario) da Etapa 1.
+  - SshHelper.ps1 e SshPassHelper.cmd na mesma pasta deste script.
 
  RESULTADO:
-  - Inventory_<PLANTA>.txt   -> relatorio completo organizado
-  - NetworkMap_<PLANTA>.html -> gerado automaticamente ao final (visao 2D)
+  - Inventory_<PLANTA>.txt         -> inventario completo com indice executivo
+  - Inventory_Summary_<PLANTA>.txt -> relatorio executivo consolidado
+  - NetworkMap_<PLANTA>.html       -> mapa 2D interativo offline (PT-BR / EN)
 ================================================================================
 #>
 
@@ -23,17 +23,15 @@
 # Nome da filial/planta - DEVE ser igual ao usado na Etapa 1
 $Planta = "MATRIZ"          # <<< PREENCHER (igual ao Scan-Switches.ps1)
 
-# Login SSH (usuario/senha) - identico ao da Etapa 1
-$SshUser  = "seu_usuario"   # <<< PREENCHER
+# Login SSH (deixe vazio ou "seu_usuario" para digitar interativamente)
+$SshUser  = ""              # <<< OPCIONAL: pre-definir usuario SSH
 $SshPort  = 22
-# A SENHA sera pedida interativamente na execucao (nao fica salva em arquivo)
 
-# Quais switches coletar: "TODOS" usa todos do CSV, ou informe lista:
+# Quais switches coletar: "TODOS" usa todos com SshOk do CSV, ou informe array:
 #   $IpsAlvo = @("192.168.10.2", "192.168.10.5")
 $IpsAlvo = "TODOS"
 
 # Comandos coletados de cada switch (SOMENTE LEITURA - apenas 'show ...').
-# Por seguranca, qualquer comando fora da allowlist read-only e bloqueado.
 $Comandos = @(
     # --- Identidade e versao ---
     "show version"
@@ -99,8 +97,9 @@ $Comandos = @(
     "show policy-map"
 )
 
-# Tempo limite por comando SSH (segundos)
+# Tempo limite por comando SSH e abertura de conexao (segundos)
 $TimeoutComando = 30
+$TimeoutConexao = 10
 
 # Intervalo entre dispositivos (segundos)
 $DelayEntreSwitches = 1
@@ -116,14 +115,17 @@ $ArquivoTxt = Join-Path $PastaSaida "Inventory_$PlantaFile.txt"
 $CsvEntrada = Join-Path $PastaSaida "Switches_Alive_$PlantaFile.csv"
 $KnownHosts = Join-Path $PastaSaida "known_hosts"
 
-if (-not (Test-ValidSshUser $SshUser)) {
-    Write-Host "ERRO: '$SshUser' nao e um usuario SSH valido." -ForegroundColor Red
+if (-not (Test-Path -LiteralPath $CsvEntrada -PathType Leaf)) {
+    Write-Host "ERRO: $CsvEntrada nao encontrado." -ForegroundColor Red
+    Write-Host "Rode primeiro o Scan-Switches.ps1 (Etapa 1)." -ForegroundColor Yellow
     exit 1
 }
 
-if (-not (Test-Path -LiteralPath $CsvEntrada)) {
-    Write-Host "ERRO: $CsvEntrada nao encontrado." -ForegroundColor Red
-    Write-Host "Rode primeiro o Scan-Switches.ps1 (Etapa 1)." -ForegroundColor Yellow
+if ([string]::IsNullOrWhiteSpace($SshUser) -or $SshUser.Trim() -ieq 'seu_usuario') {
+    $SshUser = (Read-Host "Usuario SSH").Trim()
+}
+if (-not (Test-ValidSshUser $SshUser)) {
+    Write-Host "ERRO: '$SshUser' nao e um usuario SSH valido." -ForegroundColor Red
     exit 1
 }
 
@@ -139,21 +141,22 @@ if ($Comandos.Count -eq 0) {
     exit 1
 }
 
-$csv = @(Import-Csv -LiteralPath $CsvEntrada)
-if ($IpsAlvo -ne "TODOS") {
-    $csv = @($csv | Where-Object { $IpsAlvo -contains $_.Ip })
+$csvTodos = @(Import-Csv -LiteralPath $CsvEntrada)
+$csvFiltrado = $csvTodos
+if (-not ($IpsAlvo -is [string] -and $IpsAlvo.Trim() -ieq "TODOS")) {
+    $listaIps = @($IpsAlvo)
+    $csvFiltrado = @($csvTodos | Where-Object { $listaIps -contains $_.Ip })
 }
-$alvos = @($csv | Where-Object { $_.SshOk -eq $true -or $_.SshOk -eq "True" })
+$alvos = @($csvFiltrado | Where-Object { $_.SshOk -eq $true -or $_.SshOk -eq "True" })
 
 if ($alvos.Count -eq 0) {
-    Write-Host "Nenhum switch com SSH OK no CSV. Rode a Etapa 1 novamente." -ForegroundColor Red
+    Write-Host "Nenhum switch com SSH OK correspondente em $CsvEntrada. Rode a Etapa 1 novamente." -ForegroundColor Red
     exit 1
 }
 
-$SshExe     = Get-SshExePath
-$AskPassExe = Initialize-AskPass -WorkDir $PastaSaida
+$SshExe      = Get-SshExePath
+$AskPassPath = Get-SshAskPassPath -WorkDir $PastaSaida
 
-# --- Pede a senha UMA vez ---
 $secPass = Read-Host "Senha SSH de '$SshUser'" -AsSecureString
 $SshPass = $null
 $BSTR = [IntPtr]::Zero
@@ -165,93 +168,95 @@ try {
     $BSTR = [IntPtr]::Zero
 
     Write-Host ""
-    Write-Host "=== ETAPA 2: COLETA DE INVENTARIO - $Planta ===" -ForegroundColor Cyan
+    Write-Host "=== ETAPA 2: COLETA DE INVENTARIO (READ-ONLY) - $Planta ===" -ForegroundColor Cyan
     Write-Host "Dispositivos: $($alvos.Count) | Comandos por dispositivo: $($Comandos.Count)"
     Write-Host "Arquivo de saida: $ArquivoTxt"
-    Write-Host "Modo: SOMENTE LEITURA (apenas comandos 'show')"
+    Write-Host "Modo: 100% SOMENTE LEITURA (apenas comandos 'show')"
     Write-Host ""
 
-    $cabecalho = @"
-================================================================================
- INVENTARIO DE REDE - $Planta
- Gerado em: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
- Fonte   : coleta automatica via SSH (comandos show, somente leitura)
-================================================================================
-"@
-    Set-Content -LiteralPath $ArquivoTxt -Value $cabecalho -Encoding UTF8
-
-    $falhas = @()
-    $indice = 0
+    $inicioColeta = Get-Date
+    $coletas = New-Object System.Collections.Generic.List[object]
+    $secLine = '=' * 70
+    $indice  = 0
 
     foreach ($dev in $alvos) {
         $indice++
         $ip = $dev.Ip
         Write-Host "[$indice/$($alvos.Count)] Coletando $ip ..." -ForegroundColor Yellow -NoNewline
 
-        $bloco = @"
-
---------------------------------------------------------------------------------
- DISPOSITIVO $indice DE $($alvos.Count)
- IP        : $ip
- Ping      : $($dev.Ping)
- SshOk     : $($dev.SshOk)
- Coletado  : $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
---------------------------------------------------------------------------------
-"@
-
+        $swTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $sbDev = New-Object System.Text.StringBuilder (1024 * 32)
         $comandosOk = 0
         $comandosFalha = 0
+
         foreach ($cmd in $Comandos) {
             try {
                 $r = Invoke-SshCommand -Ip $ip -User $SshUser -Pass $SshPass -Port $SshPort `
-                     -Command $cmd -TimeoutSec $TimeoutComando -AskPassExe $AskPassExe `
-                     -SshExe $SshExe -KnownHostsPath $KnownHosts
-                $bloco += "`n### $cmd`n" + $r.Output
+                     -Command $cmd -TimeoutSec $TimeoutComando -ConnectTimeoutSec $TimeoutConexao `
+                     -AskPassPath $AskPassPath -SshExe $SshExe -KnownHostsPath $KnownHosts -MaxRetries 1
+                [void]$sbDev.AppendLine("")
+                [void]$sbDev.AppendLine("### $cmd")
+                if ($r.Output) { [void]$sbDev.AppendLine($r.Output) }
                 if ($r.TimedOut) {
-                    $bloco += "`n[ERRO: timeout de ${TimeoutComando}s]`n"
+                    [void]$sbDev.AppendLine("[ERRO: timeout de ${TimeoutComando}s]")
+                    $comandosFalha++
+                } elseif ($r.ExitCode -ne 0) {
+                    [void]$sbDev.AppendLine("[ERRO: falha na sessao SSH (codigo $($r.ExitCode))]")
                     $comandosFalha++
                 } else {
                     $comandosOk++
                 }
+                [void]$sbDev.AppendLine("")
+                [void]$sbDev.AppendLine($secLine)
             } catch {
-                $bloco += "`n### $cmd`n[ERRO ao executar: $($_.Exception.Message)]`n"
+                [void]$sbDev.AppendLine("")
+                [void]$sbDev.AppendLine("### $cmd")
+                [void]$sbDev.AppendLine("[ERRO ao executar: $($_.Exception.Message)]")
+                [void]$sbDev.AppendLine("")
+                [void]$sbDev.AppendLine($secLine)
                 $comandosFalha++
             }
         }
+        $swTimer.Stop()
+        $durSeg = [int][Math]::Round($swTimer.Elapsed.TotalSeconds)
 
-        Write-Host " OK ($comandosOk comandos, $comandosFalha falhas)" -ForegroundColor Green
-        if ($comandosFalha -gt 0) { $falhas += "$ip : $comandosFalha comando(s) com erro/timeout" }
+        if ($comandosFalha -gt 0) {
+            Write-Host " OK ($comandosOk comandos, $comandosFalha falhas em ${durSeg}s)" -ForegroundColor Yellow
+        } else {
+            Write-Host " OK ($comandosOk comandos em ${durSeg}s)" -ForegroundColor Green
+        }
 
-        Add-Content -LiteralPath $ArquivoTxt -Value $bloco -Encoding UTF8
+        $coletas.Add([pscustomobject]@{
+            Ip         = $ip
+            Ping       = $dev.Ping
+            SshOk      = $true
+            Ok         = $true
+            Bloco      = $sbDev.ToString()
+            Erro       = ""
+            ComandosOk = $comandosOk
+            FalhasCmd  = $comandosFalha
+            ColetadoEm = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+            DuracaoSeg = $durSeg
+        })
+
         if ($indice -lt $alvos.Count -and $DelayEntreSwitches -gt 0) {
             Start-Sleep -Seconds $DelayEntreSwitches
         }
     }
 
-    $rodape = @"
-
-================================================================================
- FIM DO INVENTARIO - $Planta
- Dispositivos processados : $($alvos.Count)
- Falhas                    : $($falhas.Count)
-$(if ($falhas.Count -gt 0) { ($falhas | ForEach-Object { "  - $_" }) -join "`n" })
-================================================================================
-"@
-    Add-Content -LiteralPath $ArquivoTxt -Value $rodape -Encoding UTF8
+    Write-InventoryTxtReport -FilePath $ArquivoTxt -Planta $Planta -Coletas $coletas.ToArray() `
+        -ScanResults $csvTodos -RangeInfo "CSV ($CsvEntrada)" -SshPort $SshPort `
+        -ComandosPorSwitch $Comandos.Count -InicioColeta $inicioColeta -FimColeta (Get-Date)
 
     Write-Host ""
     Write-Host "=== CONCLUIDO ===" -ForegroundColor Green
-    Write-Host "Relatorio: $ArquivoTxt"
-    if ($falhas.Count -gt 0) {
-        Write-Host "Falhas ($($falhas.Count)):" -ForegroundColor Red
-        $falhas | ForEach-Object { Write-Host "  - $_" }
-    }
+    Write-Host "Relatorio TXT: $ArquivoTxt"
 
-    # ------------------------- GERAR HTML (in-process) ------------------------
+    # ------------------------- GERAR HTML + RESUMO TXT (in-process) -----------
     $htmlScript = Join-Path $PastaSaida "Generate-NetworkMap.ps1"
-    if (Test-Path -LiteralPath $htmlScript) {
+    if (Test-Path -LiteralPath $htmlScript -PathType Leaf) {
         Write-Host ""
-        Write-Host "Gerando mapa HTML..." -ForegroundColor Cyan
+        Write-Host "Gerando mapa HTML e resumo executivo..." -ForegroundColor Cyan
         & $htmlScript -Planta $Planta -TxtPath $ArquivoTxt -OutputDir $PastaSaida
     }
 } finally {

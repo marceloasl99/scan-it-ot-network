@@ -46,7 +46,8 @@ param(
     [string]$TxtPath = "",
     [string]$OutputDir = "",
     [ValidateSet("pt", "en")]
-    [string]$Lang = "pt"
+    [string]$Lang = "pt",
+    [switch]$NoSummaryTxt
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,16 +89,46 @@ function Normalize-IntfName([string]$Name) {
     return $n
 }
 
-function Expand-VlanList([string]$VlanExpr) {
+function Format-CleanDeviceName([string]$RawName) {
+    if ([string]::IsNullOrWhiteSpace($RawName)) { return "" }
+    $n = $RawName.Trim()
+    # Remove parenteses de serial anexado pelo CDP em Nexus/FortiGate ex: "SW-01(FOC1234)"
+    if ($n -match '^([A-Za-z0-9._\-]+)\([A-Za-z0-9\-]+\)$') { $n = $Matches[1] }
+    # Preserva IPv4 (ex: 10.99.200.1) e MAC Cisco pontuado (ex: 001b.1b12.3456)
+    if ($n -match '^\d{1,3}(?:\.\d{1,3}){3}$') { return $n }
+    if ($n -match '^[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}$') { return $n }
+    if ($n -match '^(?:[0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}$') { return $n }
+    # Remove sufixo DNS/FQDN apenas quando o prefixo nao for puramente numerico
+    if ($n -match '^([A-Za-z0-9_\-]*[A-Za-z][A-Za-z0-9_\-]*)\.[A-Za-z][A-Za-z0-9.\-]*$') {
+        return $Matches[1]
+    }
+    return $n
+}
+
+function Expand-VlanList([string]$VlanExpr, [int[]]$PlantVlans = @()) {
     $result = New-Object 'System.Collections.Generic.HashSet[int]'
-    if ([string]::IsNullOrWhiteSpace($VlanExpr)) { return [int[]]@() }
-    if ($VlanExpr -match '(?i)^(ALL|1-4094|1-4093)$') { return [int[]]@() }
-    foreach ($part in ($VlanExpr -split ',')) {
+    if ([string]::IsNullOrWhiteSpace($VlanExpr)) { return ,[int[]]@() }
+    $ve = $VlanExpr.Trim()
+    if ($ve -match '(?i)^none$') { return ,[int[]]@() }
+    if ($ve -match '(?i)^(ALL|1-4094|1-4093|1-1005)$') {
+        foreach ($pv in $PlantVlans) { [void]$result.Add([int]$pv) }
+        $arrAll = New-Object int[] $result.Count
+        $result.CopyTo($arrAll)
+        [array]::Sort($arrAll)
+        return ,$arrAll
+    }
+    foreach ($part in ($ve -split ',')) {
         $p = $part.Trim()
         if ($p -match '^(\d+)-(\d+)$') {
             $a = [int]$Matches[1]; $b = [int]$Matches[2]
-            if ($b -ge $a -and ($b - $a) -le 512) {
-                for ($v = $a; $v -le $b; $v++) { [void]$result.Add($v) }
+            if ($b -ge $a) {
+                if (($b - $a) -le 512) {
+                    for ($v = $a; $v -le $b; $v++) { [void]$result.Add($v) }
+                } elseif ($PlantVlans.Count -gt 0) {
+                    foreach ($pv in $PlantVlans) {
+                        if ($pv -ge $a -and $pv -le $b) { [void]$result.Add([int]$pv) }
+                    }
+                }
             }
         } elseif ($p -match '^\d+$') {
             [void]$result.Add([int]$p)
@@ -194,18 +225,20 @@ $swPortErrMeta = @{}   # "$sw|$normPort" -> "Total=140 (...)"
 $swVlanIdsMap  = @{}   # "$sw" -> int[]
 
 # ------------------------- Extracao por dispositivo ---------------------------
-$blocos = [regex]::Matches($txt, "(?ms)^ DISPOSITIVO\s+\d+\s+DE\s+\d+.*?(?=^ DISPOSITIVO\s+\d+\s+DE\s+\d+|\z)")
+$blocos = [regex]::Matches($txt, "(?ms)^(?:\s*[-=]{40,}\r?\n)?\s*DISPOSITIVO\s+\d+\s+DE\s+\d+\b.*?(?=^(?:\s*[-=]{40,}\r?\n)?\s*DISPOSITIVO\s+\d+\s+DE\s+\d+\b|^={40,}\r?\n\s*FIM\b|\z)")
 
 $devIndex = 0
+$seenSwLabels = @{}
 foreach ($b in $blocos) {
     $devIndex++
     $bloco = $b.Value
-    $ip    = if ($bloco -match "IP\s*:\s*([\d\.]+)") { $Matches[1] } else { "?" }
-    $sshOk = if ($bloco -match "SshOk\s+:\s+(\w+)") { $Matches[1] } else { "True" }
+    $headerPart = if ($bloco -match "(?ms)\A(.*?)(?=^###\s+|\z)") { $Matches[1] } else { "" }
+    $ip    = if ($headerPart -match "IP\s*:\s*([\d\.]+)") { $Matches[1] } elseif ($bloco -match "IP\s*:\s*([\d\.]+)") { $Matches[1] } else { "?" }
+    $sshOk = if ($headerPart -match "SshOk\s*:\s*(\w+)") { $Matches[1] } elseif ($bloco -match "SshOk\s*:\s*(\w+)") { $Matches[1] } else { "True" }
 
     $secoesMap   = @{}
     $secoesOrdem = New-Object System.Collections.Generic.List[string]
-    $secMatches  = [regex]::Matches($bloco, "(?ms)^###\s+([^\r\n]+)\r?\n(.*?)(?=^###\s+|^={10,}|\z)")
+    $secMatches  = [regex]::Matches($bloco, "(?ms)^###\s+([^\r\n]+)\r?\n(.*?)(?=^###\s+|^={10,}|^-{40,}\s*\z|\z)")
     foreach ($sm in $secMatches) {
         $cmdName = $sm.Groups[1].Value.Trim()
         $cmdBody = $sm.Groups[2].Value.TrimEnd()
@@ -213,40 +246,60 @@ foreach ($b in $blocos) {
         $secoesOrdem.Add($cmdName)
     }
 
-    # --- Identidade (show version) ---
-    $verTxt = Get-SecaoTexto $secoesMap @("show version")
-    if (-not $verTxt) { $verTxt = $bloco }
+    # --- Identidade (show version / get system status / show system status) ---
+    $verTxt = Get-SecaoTexto $secoesMap @("show version", "get system status", "show system status")
+    $sysStatTxt = Get-SecaoTexto $secoesMap @("get system status", "show system status")
+    $idSearchTxt = (@($verTxt, $sysStatTxt) | Where-Object { $_ }) -join "`n"
+    if (-not $verTxt) { $verTxt = $headerPart }
 
     $hostname = ""
-    if ($bloco -match "(?im)^hostname:?\s+([A-Za-z0-9._\-]+)") { $hostname = $Matches[1] }
-    if (-not $hostname -and $verTxt -match "(?m)^([A-Za-z0-9._\-]+)\s+uptime is\b") { $hostname = $Matches[1] }
-    if (-not $hostname -and $bloco -match "(?m)^([A-Za-z0-9._\-]+)\s*#") { $hostname = $Matches[1] }
-    $hostname = ($hostname -replace '\..*$', '')
+    if ($idSearchTxt -match "(?m)^\s*([A-Za-z0-9._\-]+)\s+uptime is\b") { $hostname = $Matches[1] }
+    if (-not $hostname -and $idSearchTxt -match "(?im)^\s*Hostname\s*:\s*([A-Za-z0-9._\-]+)") { $hostname = $Matches[1] }
+    if (-not $hostname -and $headerPart -match "(?im)^\s*Hostname\s*:\s*([A-Za-z0-9._\-]+)") {
+        if ($Matches[1] -ne '-') { $hostname = $Matches[1] }
+    }
+    if (-not $hostname -and $idSearchTxt -match "(?m)^\s*([A-Za-z0-9._\-]+)\s*#") { $hostname = $Matches[1] }
+    $hostname = Format-CleanDeviceName $hostname
     $swLabel  = if ($hostname) { $hostname } else { $ip }
 
+    # Evita sobrescrita se dois switches tiverem o mesmo hostname padrao (ex: "Switch")
+    if ($seenSwLabels.ContainsKey($swLabel.ToUpperInvariant())) {
+        if ($ip -and $ip -ne "?" -and $swLabel -ne $ip) {
+            $swLabel = "$swLabel ($ip)"
+        } else {
+            $swLabel = "${swLabel}_$devIndex"
+        }
+    }
+    $seenSwLabels[$swLabel.ToUpperInvariant()] = $true
+
     $versao = ""
-    if ($verTxt -match "(?i)(Cisco IOS[^\r\n]*)") { $versao = $Matches[1].Trim() }
-    elseif ($verTxt -match "(?i)(Cisco Nexus[^\r\n]*)") { $versao = $Matches[1].Trim() }
-    elseif ($verTxt -match '(?i)System image file is "([^"]+)"') { $versao = $Matches[1].Trim() }
-    elseif ($verTxt -match '(?im)^[^\r\n]*(FortiGate|FortiOS)[^\r\n]*') { $versao = $Matches[0].Trim() }
-    elseif ($verTxt -match '(?im)^Version\s*:\s*([0-9][^\r\n]*)') { $versao = "FortiOS Version " + $Matches[1].Trim() }
+    if ($idSearchTxt -match "(?i)(Cisco IOS XE[^\r\n]*)") { $versao = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?i)(Cisco IOS[^\r\n]*)") { $versao = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?i)(Cisco Nexus[^\r\n]*)") { $versao = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match '(?i)System image file is "([^"]+)"') { $versao = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match '(?im)^[^\r\n]*(FortiGate|FortiOS)[^\r\n]*') { $versao = $Matches[0].Trim() }
+    elseif ($idSearchTxt -match '(?im)^\s*Version\s*:\s*([0-9][^\r\n]*)') { $versao = "FortiOS Version " + $Matches[1].Trim() }
 
     $modelo = ""
-    if ($verTxt -match "(?im)^Model [Nn]umber\s*:\s*([^\r\n]+)") { $modelo = $Matches[1].Trim() }
-    elseif ($verTxt -match "(?im)^Model\s*:\s*([^\r\n]+)") { $modelo = $Matches[1].Trim() }
-    elseif ($verTxt -match "(?im)^cisco\s+([A-Za-z0-9\-/]+)\s+\(") { $modelo = $Matches[1].Trim() }
+    if ($idSearchTxt -match "(?im)^\s*Model [Nn]umber\s*:\s*([^\r\n]+)") { $modelo = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?im)^\s*Model\s*:\s*([^\r\n]+)") { $modelo = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?im)^\s*cisco\s+([A-Za-z0-9\-/]+)\s+(?:\([^\)]+\)\s+)?processor\b") { $modelo = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?im)^\s*Version\s*:\s*(FortiGate-[A-Za-z0-9\-]+)\s+v[0-9]") { $modelo = $Matches[1].Trim() }
 
     $serial = ""
-    if ($verTxt -match "(?im)^System serial number\s*:\s*([^\r\n]+)") { $serial = $Matches[1].Trim() }
-    elseif ($verTxt -match "(?im)^Serial[\s\-][Nn]umber\s*:\s*([^\r\n]+)") { $serial = $Matches[1].Trim() }
-    elseif ($verTxt -match "(?im)^Processor board ID\s+([^\r\n]+)") { $serial = $Matches[1].Trim() }
+    if ($idSearchTxt -match "(?im)^\s*System serial number\s*:\s*([^\r\n]+)") { $serial = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?im)^\s*Serial[\s\-][Nn]umber\s*:\s*([^\r\n]+)") { $serial = $Matches[1].Trim() }
+    elseif ($idSearchTxt -match "(?im)^\s*Processor board ID\s+([^\r\n]+)") { $serial = $Matches[1].Trim() }
 
     $uptime = ""
-    if ($verTxt -match "(?i)uptime is ([^\r\n]+)") { $uptime = $Matches[1].Trim() }
+    if ($idSearchTxt -match "(?i)uptime is ([^\r\n]+)") { $uptime = $Matches[1].Trim() }
+    $fgPerfTxt = Get-SecaoTexto $secoesMap @("get system performance status", "show system performance")
+    if (-not $uptime -and $fgPerfTxt -match "(?im)^\s*Uptime\s*:\s*([^\r\n]+)") { $uptime = $Matches[1].Trim() }
 
     $cpuTxt = Get-SecaoTexto $secoesMap @("show processes cpu sorted")
     $cpuResumo = ""
     if ($cpuTxt -match "(?i)CPU utilization for five seconds:\s*([^\r\n]+)") { $cpuResumo = $Matches[1].Trim() }
+    elseif ($fgPerfTxt -match "(?im)^\s*CPU states\s*:\s*([^\r\n]+)") { $cpuResumo = $Matches[1].Trim() }
 
     $memTxt = Get-SecaoTexto $secoesMap @("show memory statistics")
     $memResumo = ""
@@ -256,6 +309,8 @@ foreach ($b in $blocos) {
             $pct = [math]::Round(($used / $tot) * 100, 1)
             $memResumo = "$pct% ($([math]::Round($used/1MB,1))/$([math]::Round($tot/1MB,1)) MB)"
         }
+    } elseif ($fgPerfTxt -match "(?im)^\s*Memory(?:\s+states)?\s*:\s*([^\r\n]+)") {
+        $memResumo = $Matches[1].Trim()
     }
 
     # --- Falhas de coleta SSH ---
@@ -319,6 +374,12 @@ foreach ($b in $blocos) {
                         CategoriaPt = "Porta $pStat"; CategoriaEn = "Port $pStat"
                         Severidade = "CRIT"; Alvo = $pNorm; Detalhe = "VLAN: $pVlan | Desc: $pDesc"
                     })
+                } elseif ($pStat -eq "connected" -and $pDuplex -match "(?i)half") {
+                    $allErrors.Add([pscustomobject]@{
+                        Switch = $swLabel; Ip = $ip; CatKey = "cat_half_duplex"
+                        CategoriaPt = "Porta Half-Duplex"; CategoriaEn = "Half-Duplex Port"
+                        Severidade = "WARN"; Alvo = $pNorm; Detalhe = "Duplex: $pDuplex | Speed: $pSpeed | VLAN: $pVlan | Desc: $pDesc"
+                    })
                 }
                 $swPortMeta["$swLabel|$pNorm"] = @{
                     Status = $pStat; Vlan = $pVlan; Speed = $pSpeed; Duplex = $pDuplex; Desc = $pDesc
@@ -361,9 +422,11 @@ foreach ($b in $blocos) {
     }
     $swVlanIdsMap[$swLabel] = $swVlanList.ToArray()
 
-    # --- EtherChannel / Port-Channel (antes de Trunk para mapear membros -> PoX) ---
+    # --- EtherChannel / Port-Channel (antes de Trunk para mapear membros -> PoX, suporta multi-linha) ---
     $ecTxt = Get-SecaoTexto $secoesMap @("show etherchannel summary", "show port-channel summary")
     if ($ecTxt) {
+        $lastChObj = $null
+        $lastPoBase = ""
         foreach ($ln in ($ecTxt -split "\r?\n")) {
             if ($ln -match "^\s*(\d+)\s+(Po\d+)(\([^\)]+\))?\s+(\S+)\s*(.*)$") {
                 $chGroup = $Matches[1]
@@ -378,10 +441,12 @@ foreach ($b in $blocos) {
                         $swMemberToPo["$swLabel|$memNorm"] = $poBase
                     }
                 }
-                $allChannels.Add([pscustomobject]@{
+                $lastPoBase = $poBase
+                $lastChObj = [pscustomobject]@{
                     Switch = $swLabel; Ip = $ip; Grupo = $chGroup; PortChannel = $chPo
                     Protocolo = $chProto; Portas = $chPorts
-                })
+                }
+                $allChannels.Add($lastChObj)
                 if ($poFlags -match "\((SD|RD|D)\)") {
                     $allErrors.Add([pscustomobject]@{
                         Switch = $swLabel; Ip = $ip; CatKey = "cat_ec_down"
@@ -389,24 +454,34 @@ foreach ($b in $blocos) {
                         Severidade = "WARN"; Alvo = $chPo; Detalhe = "Protocol: $chProto | Ports: $chPorts"
                     })
                 }
+            } elseif ($null -ne $lastChObj -and $ln -match "^\s{18,}([A-Za-z]+\d+[A-Za-z0-9/\.\-\(\)\s]+)$") {
+                $extraPorts = $Matches[1].Trim()
+                $lastChObj.Portas = ($lastChObj.Portas + " " + $extraPorts).Trim()
+                foreach ($tok in ($extraPorts -split '\s+')) {
+                    if ($tok -match '^([A-Za-z]+\d+[A-Za-z0-9/\.\-]*)') {
+                        $memNorm = Normalize-IntfName $Matches[1]
+                        $swMemberToPo["$swLabel|$memNorm"] = $lastPoBase
+                    }
+                }
             }
         }
     }
 
-    # --- Trunks (show interfaces trunk - 4 subtabelas mescladas) ---
+    # --- Trunks (show interfaces trunk - 4 subtabelas mescladas + suporte a quebra multi-linha de VLANs) ---
     $swTrunkCount = 0
     $trunkTxt = Get-SecaoTexto $secoesMap @("show interfaces trunk")
     if ($trunkTxt) {
         $trunkMap = [ordered]@{}
         $tMode = 0
+        $lastTrunkPort = ""
         foreach ($ln in ($trunkTxt -split "\r?\n")) {
-            if ($ln -match "^\s*Port\s+Mode\s+Encapsulation") { $tMode = 1; continue }
-            if ($ln -match "^\s*Port\s+Vlans allowed on trunk") { $tMode = 2; continue }
-            if ($ln -match "^\s*Port\s+Vlans allowed and active") { $tMode = 3; continue }
-            if ($ln -match "^\s*Port\s+Vlans in spanning tree forwarding") { $tMode = 4; continue }
+            if ($ln -match "^\s*Port\s+Mode\s+Encapsulation") { $tMode = 1; $lastTrunkPort = ""; continue }
+            if ($ln -match "^\s*Port\s+Vlans allowed on trunk") { $tMode = 2; $lastTrunkPort = ""; continue }
+            if ($ln -match "^\s*Port\s+Vlans allowed and active") { $tMode = 3; $lastTrunkPort = ""; continue }
+            if ($ln -match "^\s*Port\s+Vlans in spanning tree forwarding") { $tMode = 4; $lastTrunkPort = ""; continue }
             if ([string]::IsNullOrWhiteSpace($ln) -or $ln -match "^\s*-+") { continue }
 
-            if ($tMode -eq 1 -and $ln -match "^\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)") {
+            if ($tMode -eq 1 -and $ln -match "^\s*([A-Za-z][A-Za-z0-9/\.\-:]*)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)") {
                 $tp = Normalize-IntfName $Matches[1]
                 $trunkMap[$tp] = [pscustomobject]@{
                     Switch = $swLabel; Ip = $ip; Porta = $tp
@@ -414,8 +489,9 @@ foreach ($b in $blocos) {
                     VlansPermitidas = ""; VlansAtivas = ""; VlansForwarding = ""
                     Descricao = if ($descMap.ContainsKey($tp)) { $descMap[$tp] } else { "" }
                 }
-            } elseif ($tMode -ge 2 -and $ln -match "^\s*(\S+)\s+(.+)$") {
-                $tp = Normalize-IntfName $Matches[1]; $val = $Matches[2].Trim()
+                $lastTrunkPort = $tp
+            } elseif ($tMode -ge 2 -and $ln -match "^\s*([A-Za-z][A-Za-z0-9/\.\-:]*)\s+(.+)$") {
+                $tp = Normalize-IntfName $Matches[1]; $val = ($Matches[2].Trim() -replace '\s+', '')
                 if (-not $trunkMap.Contains($tp)) {
                     $trunkMap[$tp] = [pscustomobject]@{
                         Switch = $swLabel; Ip = $ip; Porta = $tp
@@ -427,6 +503,14 @@ foreach ($b in $blocos) {
                 if ($tMode -eq 2) { $trunkMap[$tp].VlansPermitidas = $val }
                 elseif ($tMode -eq 3) { $trunkMap[$tp].VlansAtivas = $val }
                 elseif ($tMode -eq 4) { $trunkMap[$tp].VlansForwarding = $val }
+                $lastTrunkPort = $tp
+            } elseif ($tMode -ge 2 -and $lastTrunkPort -and $trunkMap.Contains($lastTrunkPort) -and $ln -match "^\s{6,}([\d,\-\s]+)$") {
+                $cont = ($Matches[1].Trim() -replace '\s+', '')
+                if ($cont) {
+                    if ($tMode -eq 2) { $trunkMap[$lastTrunkPort].VlansPermitidas = ($trunkMap[$lastTrunkPort].VlansPermitidas.TrimEnd(',') + "," + $cont.TrimStart(',')) }
+                    elseif ($tMode -eq 3) { $trunkMap[$lastTrunkPort].VlansAtivas = ($trunkMap[$lastTrunkPort].VlansAtivas.TrimEnd(',') + "," + $cont.TrimStart(',')) }
+                    elseif ($tMode -eq 4) { $trunkMap[$lastTrunkPort].VlansForwarding = ($trunkMap[$lastTrunkPort].VlansForwarding.TrimEnd(',') + "," + $cont.TrimStart(',')) }
+                }
             }
         }
         foreach ($tk in $trunkMap.Values) {
@@ -449,51 +533,61 @@ foreach ($b in $blocos) {
         $cdpBlocks = $cdpTxt -split "-{10,}"
         foreach ($cb in $cdpBlocks) {
             if ($cb -notmatch "Device ID:") { continue }
-            $nDev  = if ($cb -match "(?i)Device ID:\s*([^\r\n]+)") { ($Matches[1].Trim() -replace '\..*$', '') } else { "?" }
-            $nIp   = if ($cb -match "(?i)IP address:\s*(\d+\.\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
+            $nDev  = if ($cb -match "(?i)Device ID:\s*([^\r\n]+)") { Format-CleanDeviceName $Matches[1] } else { "?" }
+            $nIp   = if ($cb -match "(?i)IP(?:v4)? address:\s*(\d+\.\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
             $nPlat = if ($cb -match "(?i)Platform:\s*([^,\r\n]+)") { $Matches[1].Trim() } else { "" }
             $nCap  = if ($cb -match "(?i)Capabilities:\s*([^\r\n]+)") { $Matches[1].Trim() } else { "" }
             $nLoc  = if ($cb -match "(?i)Interface:\s*([^,\r\n]+)") { Normalize-IntfName $Matches[1] } else { "" }
             $nRem  = if ($cb -match "(?i)Port ID \(outgoing port\):\s*([^\r\n]+)") { Normalize-IntfName $Matches[1] } else { "" }
             $nNat  = if ($cb -match "(?i)Native VLAN:\s*(\d+)") { $Matches[1] } else { "" }
-            $allNeighbors.Add([pscustomobject]@{
-                Switch = $swLabel; Ip = $ip; Protocolo = "CDP"; PortaLocal = $nLoc
-                Vizinho = $nDev; VizinhoIp = $nIp; PortaRemota = $nRem
-                Plataforma = $nPlat; Capabilities = $nCap; NativeVlan = $nNat
-            })
+            if ($nDev -and ($nLoc -or $nRem -or $nIp)) {
+                $allNeighbors.Add([pscustomobject]@{
+                    Switch = $swLabel; Ip = $ip; Protocolo = "CDP"; PortaLocal = $nLoc
+                    Vizinho = $nDev; VizinhoIp = $nIp; PortaRemota = $nRem
+                    Plataforma = $nPlat; Capabilities = $nCap; NativeVlan = $nNat
+                })
+            }
         }
     }
 
-    # --- LLDP Neighbors Detail ---
+    # --- LLDP Neighbors Detail (com fallback para Port Description quando Port id for MAC ex: FortiGate/Aruba) ---
     $lldpTxt = Get-SecaoTexto $secoesMap @("show lldp neighbors detail")
     if ($lldpTxt) {
         $lldpBlocks = $lldpTxt -split "-{10,}"
         foreach ($lb in $lldpBlocks) {
             if ($lb -notmatch "(?i)Local Intf:|System Name:") { continue }
             $nLoc  = if ($lb -match "(?i)Local Intf:\s*([^\r\n]+)") { Normalize-IntfName $Matches[1] } else { "" }
-            $nRem  = if ($lb -match "(?i)Port id:\s*([^\r\n]+)") { Normalize-IntfName $Matches[1] } else { "" }
-            $nDev  = if ($lb -match "(?i)System Name:\s*([^\r\n]+)") { ($Matches[1].Trim() -replace '\..*$', '') } else { "" }
-            if (-not $nDev -and $lb -match "(?i)Chassis id:\s*([^\r\n]+)") { $nDev = $Matches[1].Trim() }
-            $nIp   = if ($lb -match "(?i)IP:\s*(\d+\.\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
-            $nPlat = if ($lb -match "(?is)System Description:\s*\r?\n\s*([^\r\n]+)") { $Matches[1].Trim() } else { "" }
+            $rawRem = if ($lb -match "(?i)Port id:\s*([^\r\n]+)") { $Matches[1].Trim() } else { "" }
+            $pDescRem = if ($lb -match "(?i)Port Description:\s*([^\r\n]+)") { $Matches[1].Trim() } else { "" }
+            if (($rawRem -match '^[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}$' -or $rawRem -match '^(?:[0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}$') -and
+                $pDescRem -and $pDescRem -notmatch '(?i)^(not advertised|null|none|-)$' -and $pDescRem -match '^[A-Za-z0-9/\.\-_]{1,32}$') {
+                $rawRem = $pDescRem
+            }
+            $nRem  = Normalize-IntfName $rawRem
+            $nDev  = if ($lb -match "(?i)System Name:\s*([^\r\n]+)") { Format-CleanDeviceName $Matches[1] } else { "" }
+            if ($nDev -match '(?i)^(not advertised|null|-)$') { $nDev = "" }
+            if (-not $nDev -and $lb -match "(?i)Chassis id:\s*([^\r\n]+)") { $nDev = Format-CleanDeviceName $Matches[1] }
+            $nIp   = if ($lb -match "(?i)(?:IP|Management Address(?:es)?\s*[:\-]?\s*IP(?:v4)?)\s*:\s*(\d+\.\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
+            $nPlat = if ($lb -match "(?is)System Description:\s*(?:\r?\n\s*)?([^\r\n]+)") { $Matches[1].Trim() } else { "" }
+            $nNat  = if ($lb -match "(?i)(?:Port )?VLAN ID:\s*(\d+)") { $Matches[1] } else { "" }
             if ($nDev -or $nLoc) {
                 $allNeighbors.Add([pscustomobject]@{
                     Switch = $swLabel; Ip = $ip; Protocolo = "LLDP"; PortaLocal = $nLoc
                     Vizinho = $nDev; VizinhoIp = $nIp; PortaRemota = $nRem
-                    Plataforma = $nPlat; Capabilities = ""; NativeVlan = ""
+                    Plataforma = $nPlat; Capabilities = ""; NativeVlan = $nNat
                 })
             }
         }
     }
 
-    # --- Rotas (show ip route) ---
+    # --- Rotas (show ip route / FortiGate get router info routing-table all) ---
     $swRouteCount = 0
-    $routeTxt = Get-SecaoTexto $secoesMap @("show ip route")
+    $routeTxt = Get-SecaoTexto $secoesMap @("show ip route", "get router info routing-table all")
     if ($routeTxt) {
         foreach ($ln in ($routeTxt -split "\r?\n")) {
-            if ($ln -match "^\s*([CLSO\*DBRiaE12\s]{1,6}?)\s+(\d+\.\d+\.\d+\.\d+(?:/\d+)?)\s+(.*)$") {
-                $rCode = $Matches[1].Trim(); $rPref = $Matches[2].Trim(); $rRest = $Matches[3].Trim()
-                if ($rCode -and $rCode -notmatch "^(Codes|Gateway)") {
+            if ($ln -match "^\s*([CLSO\*DBRiaE12K>\s]{1,8}?)\s+(\d+\.\d+\.\d+\.\d+(?:/\d+)?)\s+(.*)$") {
+                $rCode = ($Matches[1] -replace '>', '').Trim(); $rPref = $Matches[2].Trim(); $rRest = $Matches[3].Trim()
+                if ($rCode -and $rCode -notmatch "^(Codes|Gateway|Routing)") {
                     $allRoutes.Add([pscustomobject]@{
                         Switch = $swLabel; Ip = $ip; Codigo = $rCode; Destino = $rPref; ProximoSalto = $rRest
                     })
@@ -637,7 +731,17 @@ foreach ($b in $blocos) {
     # --- Resumo de Seguranca ---
     $sshVer = ""
     $sshTxt = Get-SecaoTexto $secoesMap @("show ip ssh")
-    if ($sshTxt -match "(?i)SSH Enabled\s*-\s*version\s*([^\r\n]+)") { $sshVer = "SSH v" + $Matches[1].Trim() }
+    if ($sshTxt -match "(?i)SSH Enabled\s*-\s*version\s*([^\r\n]+)") {
+        $sshVerNum = $Matches[1].Trim()
+        $sshVer = "SSH v" + $sshVerNum
+        if ($sshVerNum -match "^1\.") {
+            $allErrors.Add([pscustomobject]@{
+                Switch = $swLabel; Ip = $ip; CatKey = "cat_ssh_v1"
+                CategoriaPt = "SSHv1 Habilitado"; CategoriaEn = "SSHv1 Enabled"
+                Severidade = "WARN"; Alvo = "SSH ($sshVer)"; Detalhe = "Protocolo legado SSH v$sshVerNum ativo; recomendado restringir para 'ip ssh version 2'"
+            })
+        }
+    }
     $psSecCount = 0
     $psTxt = Get-SecaoTexto $secoesMap @("show port-security")
     if ($psTxt) { $psSecCount = ([regex]::Matches($psTxt, "(?m)^\s*[A-Za-z]+\d+/\S+\s+\d+")).Count }
@@ -762,6 +866,7 @@ foreach ($v in ($allVlans | Sort-Object VlanId, Switch)) {
     [void]$vlanResumoMap[$vk].Nomes.Add($v.Nome)
     [void]$vlanResumoMap[$vk].Switches.Add($v.Switch)
 }
+$knownPlantVlanIds = [int[]]@($vlanResumoMap.Values | ForEach-Object { [int]$_.VlanId } | Sort-Object -Unique)
 
 # ==============================================================================
 # CONSTRUCAO DO GRAFO 2D (NOS + INTERLIGACOES PORTA-A-PORTA + VLANS NA PORTA)
@@ -869,6 +974,7 @@ foreach ($n in $allNeighbors) {
                 vlanIds = @(); ports = @(); tier = -1
             }
             $knownByUpper[$dstId.ToUpperInvariant()] = $dstId
+            if ($n.VizinhoIp) { $knownByIp[$n.VizinhoIp] = $dstId }
         }
     }
     if (-not $dstId -or $dstId -eq $srcId) { continue }
@@ -894,11 +1000,42 @@ foreach ($n in $allNeighbors) {
     $native = if ($infoA.Native) { $infoA.Native } elseif ($infoB.Native) { $infoB.Native } else { $n.NativeVlan }
     $vlans  = if ($infoA.Vlans) { $infoA.Vlans } elseif ($infoB.Vlans) { $infoB.Vlans } else { "" }
     $speed  = if ($infoA.Speed) { $infoA.Speed } elseif ($infoB.Speed) { $infoB.Speed } else { "" }
-    $errTxt = (@($infoA.Err, $infoB.Err) | Where-Object { $_ }) -join " | "
+
+    # Diagnostico automatico de interligacao: Native VLAN Mismatch e Assimetria de Trunk
+    $crossErrs = New-Object System.Collections.Generic.List[string]
+    if ($infoA.Err) { $crossErrs.Add($infoA.Err) }
+    if ($infoB.Err) { $crossErrs.Add($infoB.Err) }
+
+    if (-not $physLinksMap.Contains($canonKey)) {
+        if ($infoA.Native -match '^\d+$' -and $infoB.Native -match '^\d+$' -and $infoA.Native -ne $infoB.Native) {
+            $mmMsg = "Native VLAN Mismatch ($aId`:$aPort=$($infoA.Native) vs $bId`:$bPort=$($infoB.Native))"
+            $crossErrs.Add($mmMsg)
+            $allErrors.Add([pscustomobject]@{
+                Switch = $aId; Ip = $nodesMap[$aId].ip; CatKey = "cat_native_mismatch"
+                CategoriaPt = "Native VLAN Mismatch"; CategoriaEn = "Native VLAN Mismatch"
+                Severidade = "CRIT"; Alvo = "$aPort <-> $bId`:$bPort"; Detalhe = $mmMsg
+            })
+            $nodesMap[$aId].alerts++
+            if (-not $nodesMap[$bId].external) { $nodesMap[$bId].alerts++ }
+        } elseif ($infoA.Mode -eq "TRUNK" -and $infoB.Mode -eq "TRUNK" -and $infoA.Vlans -and $infoB.Vlans -and
+                  $infoA.Vlans -ne "ALL" -and $infoB.Vlans -ne "ALL" -and $infoA.Vlans -ne $infoB.Vlans) {
+            $setA = Expand-VlanList $infoA.Vlans $knownPlantVlanIds
+            $setB = Expand-VlanList $infoB.Vlans $knownPlantVlanIds
+            if (($setA -join ',') -ne ($setB -join ',')) {
+                $asymMsg = "Assimetria VLAN Trunk ($aId`:$aPort=[$($infoA.Vlans)] vs $bId`:$bPort=[$($infoB.Vlans)])"
+                $allErrors.Add([pscustomobject]@{
+                    Switch = $aId; Ip = $nodesMap[$aId].ip; CatKey = "cat_trunk_asym"
+                    CategoriaPt = "Assimetria de Trunk"; CategoriaEn = "Trunk VLAN Asymmetry"
+                    Severidade = "WARN"; Alvo = "$aPort <-> $bId`:$bPort"; Detalhe = $asymMsg
+                })
+            }
+        }
+    }
+    $errTxt = ($crossErrs | Where-Object { $_ }) -join " | "
 
     if (-not $physLinksMap.Contains($canonKey)) {
         $vSet = New-Object 'System.Collections.Generic.HashSet[int]'
-        foreach ($vx in (Expand-VlanList $vlans)) { [void]$vSet.Add([int]$vx) }
+        foreach ($vx in (Expand-VlanList $vlans $knownPlantVlanIds)) { [void]$vSet.Add([int]$vx) }
         if ($native -match '^\d+$') { [void]$vSet.Add([int]$native) }
         $vArr = New-Object int[] $vSet.Count; $vSet.CopyTo($vArr); [array]::Sort($vArr)
         $physLinksMap[$canonKey] = [pscustomobject]@{
@@ -924,7 +1061,7 @@ foreach ($n in $allNeighbors) {
         if (-not $existing.Vlans -and $vlans) {
             $existing.Vlans = $vlans
             $vSet = New-Object 'System.Collections.Generic.HashSet[int]'
-            foreach ($vx in (Expand-VlanList $vlans)) { [void]$vSet.Add([int]$vx) }
+            foreach ($vx in (Expand-VlanList $vlans $knownPlantVlanIds)) { [void]$vSet.Add([int]$vx) }
             if ($native -match '^\d+$') { [void]$vSet.Add([int]$native) }
             $vArr = New-Object int[] $vSet.Count; $vSet.CopyTo($vArr); [array]::Sort($vArr)
             $existing.VlanIds = $vArr
@@ -1188,14 +1325,17 @@ for ($i = 0; $i -lt $fwNodesSorted.Count; $i++) {
     $fwNodesSorted[$i]["y"] = $yTier0
 }
 
-# Posiciona Tier 4 (APs / Endpoints externos abaixo do pai)
+# Posiciona Tier 4 (APs / Endpoints externos abaixo do pai sem empilhar filhos do mesmo pai)
 $yTier4 = $yTier3A + ($maxSubRows * ($STEP_Y - 10)) + 50
 $tier4Nodes = @($nodesMap.Values | Where-Object { $_.tier -eq 4 } | Sort-Object { $_.label })
+$tier4ParentOffset = @{}
 for ($i = 0; $i -lt $tier4Nodes.Count; $i++) {
     $t4 = $tier4Nodes[$i]
     $parId = if ($parentOf.ContainsKey($t4.id)) { $parentOf[$t4.id] } else { "" }
     if ($parId -and $nodesMap[$parId].ContainsKey("x")) {
-        $t4["x"] = [int]$nodesMap[$parId]["x"]
+        $cntPar = if ($tier4ParentOffset.ContainsKey($parId)) { $tier4ParentOffset[$parId] } else { 0 }
+        $tier4ParentOffset[$parId] = $cntPar + 1
+        $t4["x"] = [int]$nodesMap[$parId]["x"] + ($cntPar * ($NODE_W + 95))
     } else {
         $t4["x"] = 160 + ($i * $STEP_X)
     }
@@ -1210,6 +1350,32 @@ for ($i = 0; $i -lt $tier5Nodes.Count; $i++) {
     $row = [int][Math]::Floor($i / 6)
     $tier5Nodes[$i]["x"] = 160 + ($col * $STEP_X)
     $tier5Nodes[$i]["y"] = $yTier5 + ($row * ($STEP_Y - 20))
+}
+
+# Passagem anti-colisao geometrica no backend para garantir JSON #topo-data ja 100% sem sobreposicao
+$allNodeVals = @($nodesMap.Values)
+for ($iter = 0; $iter -lt 14; $iter++) {
+    $movedAny = $false
+    for ($i = 0; $i -lt $allNodeVals.Count; $i++) {
+        for ($j = $i + 1; $j -lt $allNodeVals.Count; $j++) {
+            $na = $allNodeVals[$i]; $nb = $allNodeVals[$j]
+            $ax = if ($na.ContainsKey("x")) { [double]$na["x"] } else { 160.0 }
+            $ay = if ($na.ContainsKey("y")) { [double]$na["y"] } else { 160.0 }
+            $bx = if ($nb.ContainsKey("x")) { [double]$nb["x"] } else { 160.0 }
+            $by = if ($nb.ContainsKey("y")) { [double]$nb["y"] } else { 160.0 }
+            $dx = ($bx + ($NODE_W / 2.0)) - ($ax + ($NODE_W / 2.0))
+            $dy = ($by + ($NODE_H / 2.0)) - ($ay + ($NODE_H / 2.0))
+            $reqX = $NODE_W + 90.0; $reqY = $NODE_H + 120.0
+            if ([Math]::Abs($dx) -lt $reqX -and [Math]::Abs($dy) -lt $reqY) {
+                $penX = $reqX - [Math]::Abs($dx)
+                $signX = if ($dx -ge 0) { 1.0 } else { -1.0 }
+                $na["x"] = [int][Math]::Max(30, [Math]::Round($ax - ($signX * ($penX / 2.0))))
+                $nb["x"] = [int][Math]::Max(30, [Math]::Round($bx + ($signX * ($penX / 2.0))))
+                $movedAny = $true
+            }
+        }
+    }
+    if (-not $movedAny) { break }
 }
 
 # ------------------------- Analise de vulnerabilidades (CVEs) -----------------
@@ -1238,12 +1404,12 @@ if ($cveDb -and $cveDb.Available) {
 }
 
 foreach ($d in $dispositivos) {
-    $vulnByDev[$d.Hostname] = @{
-        Count = 0; Crit = 0; High = 0; Med = 0; Low = 0; Kev = 0
+    $vulnByDev[$d.Hostname] = [pscustomobject]@{
+        Total = 0; Crit = 0; High = 0; Med = 0; Low = 0; Kev = 0
         MaxCvss = 0.0; MaxEpss = 0.0; TopCve = ""; TopRisk = -1.0; OsFw = ""
     }
-    if ($cveDb -and $cveDb.Available -and (Get-Command Get-DeviceOsInfo -ErrorAction SilentlyContinue)) {
-        $osi = Get-DeviceOsInfo $d.Versao $d.Modelo
+    if (Get-Command Get-DeviceOsInfo -ErrorAction SilentlyContinue) {
+        $osi = Get-DeviceOsInfo -VersaoTxt $d.Versao -ModeloTxt "$($d.Modelo) $($d.Hostname)"
         if ($osi.Family -or $osi.Firmware) {
             $vulnByDev[$d.Hostname].OsFw = ("$($osi.Family) $($osi.Firmware)").Trim()
         }
@@ -1251,13 +1417,13 @@ foreach ($d in $dispositivos) {
 }
 foreach ($vv in $allVulns) {
     if (-not $vulnByDev.ContainsKey($vv.Device)) {
-        $vulnByDev[$vv.Device] = @{
-            Count = 0; Crit = 0; High = 0; Med = 0; Low = 0; Kev = 0
+        $vulnByDev[$vv.Device] = [pscustomobject]@{
+            Total = 0; Crit = 0; High = 0; Med = 0; Low = 0; Kev = 0
             MaxCvss = 0.0; MaxEpss = 0.0; TopCve = ""; TopRisk = -1.0; OsFw = ""
         }
     }
     $vb = $vulnByDev[$vv.Device]
-    $vb.Count++
+    $vb.Total++
     $cv = if ($null -ne $vv.Cvss) { [double]$vv.Cvss } else { 0.0 }
     $ep = if ($null -ne $vv.Epss) { [double]$vv.Epss } else { 0.0 }
     if ($cv -ge 9.0) { $vb.Crit++ }
@@ -1271,7 +1437,7 @@ foreach ($vv in $allVulns) {
     $riskScore = $(if ($vv.Kev) { 1000.0 } else { 0.0 }) + ($cv * 10.0) + $ep
     if ($riskScore -gt $vb.TopRisk) { $vb.TopRisk = $riskScore; $vb.TopCve = [string]$vv.CveId }
 }
-$vulnStats.DevicesWithCves = @($vulnByDev.Values | Where-Object { $_.Count -gt 0 }).Count
+$vulnStats.DevicesWithCves = @($vulnByDev.Values | Where-Object { $_.Total -gt 0 }).Count
 
 # Monta objetos JSON para o canvas 2D e para o Copilot
 $jsonNodes = foreach ($nd in $nodesMap.Values) {
@@ -1300,7 +1466,7 @@ $jsonNodes = foreach ($nd in $nodesMap.Values) {
     $nObj['trunksCnt']   = $nd.trunksCnt
     $nObj['vlanIds']     = @($nd.vlanIds)
     $nObj['ports']       = @($nd.ports)
-    $nObj['vulnCount']   = if ($vs) { $vs.Count } else { 0 }
+    $nObj['vulnCount']   = if ($vs) { $vs.Total } else { 0 }
     $nObj['vulnCrit']    = if ($vs) { $vs.Crit } else { 0 }
     $nObj['vulnHigh']    = if ($vs) { $vs.High } else { 0 }
     $nObj['vulnKev']     = if ($vs) { $vs.Kev } else { 0 }
@@ -1434,17 +1600,34 @@ foreach ($pl in $physLinksMap.Values) {
 # Cards de dispositivos
 $cardsSb = New-Object System.Text.StringBuilder
 foreach ($d in $dispositivos) {
+    $vsCard = if ($vulnByDev.ContainsKey($d.Hostname)) { $vulnByDev[$d.Hostname] } else { $null }
+    $cveCntCard = if ($vsCard) { [int]$vsCard.Total } else { 0 }
+    $kevCntCard = if ($vsCard) { [int]$vsCard.Kev } else { 0 }
     $alertTot = $d.AlertasCrit + $d.PortasErrDis
     $alertBadge = if ($alertTot -gt 0) {
         "<span class='badge badge-crit'><span data-i18n='badge_alerts'>Alertas</span>: $alertTot</span>"
     } else {
         "<span class='badge badge-ok' data-i18n='badge_healthy'>Saudavel</span>"
     }
-    $zoneBadge = if ($d.Zone -eq "OT") { "<span class='badge badge-ot'>OT</span>" } elseif ($d.Zone -eq "CORE") { "<span class='badge badge-info'>CORE</span>" } else { "<span class='badge badge-muted'>IT</span>" }
+    $cveBadgeHtml = if ($cveCntCard -gt 0) {
+        $cCls = if ($kevCntCard -gt 0 -or ($vsCard -and $vsCard.Crit -gt 0)) { "badge-crit" } else { "badge-warn" }
+        $kevSuffix = if ($kevCntCard -gt 0) { " ($kevCntCard KEV)" } else { "" }
+        " <span class='badge $cCls'>CVEs: $cveCntCard$kevSuffix</span>"
+    } else { "" }
+    $ndCard = if ($nodesMap.Contains($d.Hostname)) { $nodesMap[$d.Hostname] } else { $null }
+    $cardRole = if ($ndCard -and $ndCard.role) { [string]$ndCard.role } else { "" }
+    $cardZone = if ($ndCard -and $ndCard.zone) { [string]$ndCard.zone } else { $d.Zone }
+    $zoneBadge = if ($cardRole -eq "FIREWALL" -or $cardRole -eq "ROUTER") { "<span class='badge badge-warn'>$cardRole</span>" }
+                 elseif ($cardRole -eq "AP") { "<span class='badge badge-ap'>AP</span>" }
+                 elseif ($cardZone -eq "OT") { "<span class='badge badge-ot'>OT</span>" }
+                 elseif ($cardZone -eq "CORE") { "<span class='badge badge-info'>CORE</span>" }
+                 else { "<span class='badge badge-muted'>IT</span>" }
+    $hasAlertAttr = if ($alertTot -gt 0) { "1" } else { "0" }
+    $hasCveAttr   = if ($cveCntCard -gt 0) { "1" } else { "0" }
     [void]$cardsSb.Append(@"
-    <div class="card" data-switch="$(Html-Encode $d.Hostname)">
+    <div class="card filterable-card" data-switch="$(Html-Encode $d.Hostname)" data-zone="$(Html-Encode $cardZone)" data-role="$(Html-Encode $cardRole)" data-hasalert="$hasAlertAttr" data-hascve="$hasCveAttr">
       <div class="card-header">
-        <div>$zoneBadge <span class="hostname">$(Html-Encode $d.Hostname)</span> $alertBadge</div>
+        <div>$zoneBadge <span class="hostname">$(Html-Encode $d.Hostname)</span> $alertBadge$cveBadgeHtml</div>
         <span class="ip">$(Html-Encode $d.Ip)</span>
       </div>
       <div class="card-body">
@@ -1458,6 +1641,7 @@ foreach ($d in $dispositivos) {
           <span>VLANs: <strong>$($d.Vlans)</strong></span>
           <span>Trunks: <strong>$($d.Trunks)</strong></span>
           <span>Shows: <strong>$($d.SecoesCount)</strong></span>
+          <button type="button" class="btn-card-locate" data-locate-node="$(Html-Encode $d.Hostname)" data-i18n="btn_locate_map">Ver no Mapa 2D</button>
         </div>
       </div>
     </div>
@@ -1493,8 +1677,10 @@ foreach ($s in $allStpRoots) {
 $vlanResumoSb = New-Object System.Text.StringBuilder
 foreach ($vr in $vlanResumoMap.Values) {
     $nomesStr = ($vr.Nomes | Sort-Object) -join ", "
-    $swsStr   = ($vr.Switches | Sort-Object) -join ", "
-    [void]$vlanResumoSb.Append("<tr><td><strong>$($vr.VlanId)</strong></td><td>$(Html-Encode $nomesStr)</td><td>$($vr.Switches.Count)</td><td class='wrap'>$(Html-Encode $swsStr)</td></tr>`n")
+    $swSorted = @($vr.Switches | Sort-Object)
+    $swsStr   = $swSorted -join ", "
+    $swPipe   = "|" + ($swSorted -join "|") + "|"
+    [void]$vlanResumoSb.Append("<tr class='vlan-jump-row' data-switch='__MULTI__' data-switches=`"$(Html-Encode $swPipe)`" data-vlanid=`"$($vr.VlanId)`" title='Clique para destacar esta VLAN no Mapa 2D'><td><strong>$($vr.VlanId)</strong></td><td>$(Html-Encode $nomesStr)</td><td>$($vr.Switches.Count)</td><td class='wrap'>$(Html-Encode $swsStr)</td></tr>`n")
 }
 $vlanDetSb = New-Object System.Text.StringBuilder
 foreach ($v in ($allVlans | Sort-Object VlanId, Switch)) {
@@ -1633,20 +1819,20 @@ function Get-ZoneBadgeHtml([string]$Role, [string]$Zone, [bool]$IsAp) {
 }
 
 $vulnDevSb = New-Object System.Text.StringBuilder
-foreach ($d in ($dispositivos | Sort-Object @{ Expression = { $vs = $vulnByDev[$_.Hostname]; if ($vs) { ($vs.Kev * 1000.0) + ($vs.MaxCvss * 10.0) + $vs.MaxEpss } else { 0.0 } }; Descending = $true }, @{ Expression = { $vs = $vulnByDev[$_.Hostname]; if ($vs) { $vs.Count } else { 0 } }; Descending = $true }, Hostname)) {
+foreach ($d in ($dispositivos | Sort-Object @{ Expression = { $vs = $vulnByDev[$_.Hostname]; if ($vs) { ($vs.Kev * 1000.0) + ($vs.MaxCvss * 10.0) + $vs.MaxEpss } else { 0.0 } }; Descending = $true }, @{ Expression = { $vs = $vulnByDev[$_.Hostname]; if ($vs) { $vs.Total } else { 0 } }; Descending = $true }, Hostname)) {
     $nd = if ($nodesMap.Contains($d.Hostname)) { $nodesMap[$d.Hostname] } else { $null }
     $roleStr = if ($nd -and $nd.role) { [string]$nd.role } else { [string]$d.Role }
     $zoneStr = if ($nd -and $nd.zone) { [string]$nd.zone } else { [string]$d.Zone }
     $isAp = ($roleStr -eq "AP" -or $zoneStr -eq "AP" -or "$($d.Hostname) $($d.Modelo)" -match '(?i)\b(ap|wifi|wlan|aironet|cap\d+|wlc)\b')
     $zoneOrd = Get-ZoneOrder $roleStr $zoneStr $isAp
     $ipNum = Get-IpSortNum $d.Ip
-    $vs = if ($vulnByDev.ContainsKey($d.Hostname)) { $vulnByDev[$d.Hostname] } else { @{ Count=0; Crit=0; High=0; Kev=0; MaxCvss=0.0; MaxEpss=0.0; TopCve=""; OsFw="" } }
-    $riskVal = if ($vs.Count -gt 0) { ($vs.Kev * 1000.0) + ($vs.MaxCvss * 10.0) + $vs.MaxEpss } else { -1.0 }
-    $maxCvssStr = if ($vs.Count -gt 0 -and $vs.MaxCvss -gt 0) { "{0:N1}" -f $vs.MaxCvss } else { "-" }
+    $vs = if ($vulnByDev.ContainsKey($d.Hostname)) { $vulnByDev[$d.Hostname] } else { [pscustomobject]@{ Total=0; Crit=0; High=0; Med=0; Low=0; Kev=0; MaxCvss=0.0; MaxEpss=0.0; TopCve=""; OsFw="" } }
+    $riskVal = if ($vs.Total -gt 0) { ($vs.Kev * 1000.0) + ($vs.MaxCvss * 10.0) + $vs.MaxEpss } else { -1.0 }
+    $maxCvssStr = if ($vs.Total -gt 0 -and $vs.MaxCvss -gt 0) { "{0:N1}" -f $vs.MaxCvss } else { "-" }
     $devRiskLbl = if ($vs.Crit -gt 0 -or $vs.Kev -gt 0) { "CRITICAL" }
                   elseif ($vs.High -gt 0) { "HIGH" }
                   elseif ($vs.Med -gt 0) { "MEDIUM" }
-                  elseif ($vs.Count -gt 0) { "LOW" }
+                  elseif ($vs.Total -gt 0) { "LOW" }
                   else { "OK" }
     $devRiskCss = switch ($devRiskLbl) {
         "CRITICAL" { "badge-crit" } "HIGH" { "badge-err" }
@@ -1659,12 +1845,12 @@ foreach ($d in ($dispositivos | Sort-Object @{ Expression = { $vs = $vulnByDev[$
     $zBadge = Get-ZoneBadgeHtml $roleStr $zoneStr $isAp
     $fwText = if ($vs.OsFw) { $vs.OsFw } else { "-" }
     $kevCell = if ($vs.Kev -gt 0) { "<span class='badge badge-crit'>$($vs.Kev)</span>" } else { "0" }
-    [void]$vulnDevSb.Append("<tr class='vuln-dev-row' data-switch=`"$(Html-Encode $d.Hostname)`" data-zone=`"$(Html-Encode $zoneStr)`" data-role=`"$(Html-Encode $roleStr)`" data-ap=`"$apAttr`" data-sev=`"$devRiskLbl`" data-kev=`"$kevAttrDev`" data-devcves=`"$($vs.Count)`" data-crit=`"$($vs.Crit)`" data-high=`"$($vs.High)`" data-kevcount=`"$($vs.Kev)`" data-cvss=`"$($vs.MaxCvss.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture))`" data-epss=`"$($vs.MaxEpss.ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture))`" data-risk=`"$($riskVal.ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture))`" data-ip=`"$(Html-Encode $d.Ip)`" data-ipnum=`"$ipNum`" data-zoneord=`"$zoneOrd`" data-fw=`"$(Html-Encode $fwText)`" data-cve=`"$(Html-Encode $vs.TopCve)`">")
+    [void]$vulnDevSb.Append("<tr class='vuln-dev-row' data-switch=`"$(Html-Encode $d.Hostname)`" data-zone=`"$(Html-Encode $zoneStr)`" data-role=`"$(Html-Encode $roleStr)`" data-ap=`"$apAttr`" data-sev=`"$devRiskLbl`" data-kev=`"$kevAttrDev`" data-devcves=`"$($vs.Total)`" data-crit=`"$($vs.Crit)`" data-high=`"$($vs.High)`" data-kevcount=`"$($vs.Kev)`" data-cvss=`"$($vs.MaxCvss.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture))`" data-epss=`"$($vs.MaxEpss.ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture))`" data-risk=`"$($riskVal.ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture))`" data-ip=`"$(Html-Encode $d.Ip)`" data-ipnum=`"$ipNum`" data-zoneord=`"$zoneOrd`" data-fw=`"$(Html-Encode $fwText)`" data-cve=`"$(Html-Encode $vs.TopCve)`">")
     [void]$vulnDevSb.Append("<td><strong>$(Html-Encode $d.Hostname)</strong></td>")
     [void]$vulnDevSb.Append("<td>$zBadge</td>")
     [void]$vulnDevSb.Append("<td><code>$(Html-Encode $d.Ip)</code></td>")
     [void]$vulnDevSb.Append("<td><code>$(Html-Encode $fwText)</code></td>")
-    [void]$vulnDevSb.Append("<td><strong>$($vs.Count)</strong></td>")
+    [void]$vulnDevSb.Append("<td><strong>$($vs.Total)</strong></td>")
     [void]$vulnDevSb.Append("<td>$(if ($vs.Crit -gt 0) { "<span class='badge badge-crit'>$($vs.Crit)</span>" } else { "0" })</td>")
     [void]$vulnDevSb.Append("<td>$(if ($vs.High -gt 0) { "<span class='badge badge-err'>$($vs.High)</span>" } else { "0" })</td>")
     [void]$vulnDevSb.Append("<td>$kevCell</td>")
@@ -1682,7 +1868,7 @@ foreach ($vv in ($allVulns | Sort-Object @{ Expression = { ( $(if ($_.Kev) { 100
     $isAp = ($roleStr -eq "AP" -or $zoneStr -eq "AP" -or "$($vv.Device) $modelStr" -match '(?i)\b(ap|wifi|wlan|aironet|cap\d+|wlc)\b')
     $zoneOrd = Get-ZoneOrder $roleStr $zoneStr $isAp
     $ipNum = Get-IpSortNum $ipStr
-    $devCveCnt = if ($vulnByDev.ContainsKey($vv.Device)) { $vulnByDev[$vv.Device].Count } else { 0 }
+    $devCveCnt = if ($vulnByDev.ContainsKey($vv.Device)) { $vulnByDev[$vv.Device].Total } else { 0 }
 
     $cvssNum = if ($null -ne $vv.Cvss) { [double]$vv.Cvss } else { 0.0 }
     $epssNum = if ($null -ne $vv.Epss) { [double]$vv.Epss } else { 0.0 }
@@ -1722,13 +1908,143 @@ foreach ($rb in $allRawBlocks) {
 "@)
 }
 
-# ------------------------- KPIs globais ---------------------------------------
+# ------------------------- KPIs globais & Score de Saude ----------------------
 $totalPortsUp  = ($dispositivos | Measure-Object -Property PortasUp -Sum).Sum
 $totalPortsAll = ($dispositivos | Measure-Object -Property PortasTotal -Sum).Sum
 $totalErrDis   = ($dispositivos | Measure-Object -Property PortasErrDis -Sum).Sum
 if ($null -eq $totalPortsUp)  { $totalPortsUp = 0 }
 if ($null -eq $totalPortsAll) { $totalPortsAll = 0 }
 if ($null -eq $totalErrDis)   { $totalErrDis = 0 }
+
+$critErrorsCnt = @($allErrors | Where-Object { $_.Severidade -eq "CRIT" }).Count
+$warnErrorsCnt = @($allErrors | Where-Object { $_.Severidade -ne "CRIT" }).Count
+$opPenalty     = [Math]::Min(45, $critErrorsCnt * 4) + [Math]::Min(20, $warnErrorsCnt * 2)
+$cvePenalty    = 0
+if ($vulnDbOk -and $dispositivos.Count -gt 0) {
+    $devsWithKev  = @($vulnByDev.Values | Where-Object { $_.Kev -gt 0 }).Count
+    $devsWithCrit = @($vulnByDev.Values | Where-Object { $_.Crit -gt 0 }).Count
+    if ($devsWithKev -gt 0)  { $cvePenalty += [int][Math]::Round(8 + (12.0 * $devsWithKev / $dispositivos.Count)) }
+    if ($devsWithCrit -gt 0) { $cvePenalty += [int][Math]::Round(5 + (10.0 * $devsWithCrit / $dispositivos.Count)) }
+}
+$healthScore   = [Math]::Max(5, [Math]::Min(100, 100 - ($opPenalty + $cvePenalty)))
+if ($dispositivos.Count -eq 0) { $healthScore = 0 }
+$healthCss     = if ($healthScore -ge 85) { "badge-ok" } elseif ($healthScore -ge 60) { "badge-warn" } else { "badge-crit" }
+$healthLblPt   = if ($healthScore -ge 85) { "SAUDAVEL" } elseif ($healthScore -ge 60) { "ATENCAO" } else { "CRITICO" }
+$healthLblEn   = if ($healthScore -ge 85) { "HEALTHY" } elseif ($healthScore -ge 60) { "WARNING" } else { "CRITICAL" }
+
+$mapNodeListSb = New-Object System.Text.StringBuilder
+foreach ($nd in ($nodesMap.Values | Sort-Object { $_.label })) {
+    $valEnc = Html-Encode $nd.id
+    $ipHint = if ($nd.ip -and $nd.ip -ne "?") { " ($($nd.ip))" } else { "" }
+    [void]$mapNodeListSb.Append("<option value=`"$valEnc`">$(Html-Encode "$($nd.label)$ipHint [$($nd.role)]")</option>")
+}
+$mapNodeDatalistHtml = $mapNodeListSb.ToString()
+
+# ------------------------- Relatorio Executivo .TXT Consolidado ---------------
+$genTimestampFull = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+$sumSb = New-Object System.Text.StringBuilder (1024 * 32)
+$sEq = '=' * 92
+$sDs = '-' * 92
+[void]$sumSb.AppendLine($sEq)
+[void]$sumSb.AppendLine(" RELATORIO EXECUTIVO E DIAGNOSTICO DE REDE (IT/OT) - $Planta")
+[void]$sumSb.AppendLine($sEq)
+[void]$sumSb.AppendLine(" Gerado em           : $genTimestampFull")
+[void]$sumSb.AppendLine(" Arquivo de origem   : $(Split-Path -Leaf $TxtPath)")
+[void]$sumSb.AppendLine(" Indice de Saude     : $healthScore/100 ($healthLblPt)")
+[void]$sumSb.AppendLine(" Modo de Coleta      : 100% SOMENTE LEITURA (Read-Only / Zero alteracoes)")
+[void]$sumSb.AppendLine($sDs)
+[void]$sumSb.AppendLine(" INDICADORES GLOBAIS (KPIs)")
+[void]$sumSb.AppendLine("   - Ativos inventariados       : $($dispositivos.Count)  (Nos totais no grafo 2D: $($nodesMap.Count))")
+[void]$sumSb.AppendLine("   - Interligacoes porta-a-porta: $($physLinksMap.Count)")
+[void]$sumSb.AppendLine("   - Portas conectadas / total  : $totalPortsUp / $totalPortsAll  (err-disabled: $totalErrDis)")
+[void]$sumSb.AppendLine("   - VLANs ativas na planta     : $($vlanResumoMap.Count)  |  Portas Trunk: $($allTrunks.Count)  |  EtherChannels: $($allChannels.Count)")
+[void]$sumSb.AppendLine("   - Rotas L3: $($allRoutes.Count)  |  Interfaces L3/SVI: $($allL3Intf.Count)  |  Entradas ARP: $($allArp.Count)")
+[void]$sumSb.AppendLine("   - Alertas / Erros detectados : $($allErrors.Count)  (Criticos: $critErrorsCnt | Avisos/Erros: $warnErrorsCnt)")
+if ($vulnDbOk) {
+    [void]$sumSb.AppendLine("   - Vulnerabilidades (CVEs)    : $($vulnStats.Cves) em $($vulnStats.DevicesWithCves)/$($vulnStats.Devices) ativos (Criticos CVSS>=9: $($vulnStats.Crit) | KEV: $($vulnStats.Kev))")
+} else {
+    [void]$sumSb.AppendLine("   - Vulnerabilidades (CVEs)    : Base local cve-db nao carregada")
+}
+[void]$sumSb.AppendLine("")
+[void]$sumSb.AppendLine(" 1. INVENTARIO DE EQUIPAMENTOS ($($dispositivos.Count))")
+[void]$sumSb.AppendLine(" $sDs")
+[void]$sumSb.AppendLine((" {0,-22} {1,-7} {2,-15} {3,-18} {4,-14} {5,-9} {6,-8}" -f "HOSTNAME", "ZONA", "IP", "MODELO", "SERIAL", "PORTAS", "ALERT/CVE"))
+[void]$sumSb.AppendLine(" $sDs")
+foreach ($d in $dispositivos) {
+    $vsT = if ($vulnByDev.ContainsKey($d.Hostname)) { $vulnByDev[$d.Hostname] } else { $null }
+    $cvC = if ($vsT) { $vsT.Total } else { 0 }
+    $alC = $d.AlertasCrit + $d.PortasErrDis
+    $ndT = if ($nodesMap.Contains($d.Hostname)) { $nodesMap[$d.Hostname] } else { $null }
+    $zLbl = if ($ndT -and $ndT.role -eq "FIREWALL") { "FW" } elseif ($ndT -and $ndT.role -eq "ROUTER") { "RTR" } elseif ($ndT -and $ndT.role -eq "AP") { "AP" } elseif ($ndT -and $ndT.zone) { $ndT.zone } else { $d.Zone }
+    $hn  = if ($d.Hostname.Length -gt 22) { $d.Hostname.Substring(0, 21) + "~" } else { $d.Hostname }
+    $md  = if ($d.Modelo) { $(if ($d.Modelo.Length -gt 18) { $d.Modelo.Substring(0, 17) + "~" } else { $d.Modelo }) } else { "-" }
+    $sn  = if ($d.Serial) { $(if ($d.Serial.Length -gt 14) { $d.Serial.Substring(0, 13) + "~" } else { $d.Serial }) } else { "-" }
+    [void]$sumSb.AppendLine((" {0,-22} {1,-7} {2,-15} {3,-18} {4,-14} {5,-9} {6,-8}" -f $hn, $zLbl, $d.Ip, $md, $sn, "$($d.PortasUp)/$($d.PortasTotal)", "$alC/$cvC"))
+}
+[void]$sumSb.AppendLine("")
+[void]$sumSb.AppendLine(" 2. MATRIZ DE INTERLIGACOES PORTA-A-PORTA ($($physLinksMap.Count))")
+[void]$sumSb.AppendLine(" $sDs")
+if ($physLinksMap.Count -eq 0) {
+    [void]$sumSb.AppendLine("   Nenhuma interligacao CDP/LLDP detectada.")
+} else {
+    foreach ($pl in $physLinksMap.Values) {
+        $poA = if ($pl.PoA) { "[$($pl.PoA)]" } else { "" }
+        $poB = if ($pl.PoB) { "[$($pl.PoB)]" } else { "" }
+        $nat = if ($pl.NativeVlan) { "Nat:$($pl.NativeVlan)" } else { "Nat:-" }
+        $vls = if ($pl.Vlans) { "VLANs:$($pl.Vlans)" } else { "VLANs:-" }
+        $stL = if ($pl.Erros) { " [ALERTA: $($pl.Erros)]" } else { "" }
+        [void]$sumSb.AppendLine("   $($pl.NodeA):$($pl.PortA)$poA  <-->  $($pl.NodeB):$($pl.PortB)$poB  | $($pl.Modo) | $nat | $vls | $($pl.Protocolo)$stL")
+    }
+}
+[void]$sumSb.AppendLine("")
+[void]$sumSb.AppendLine(" 3. MAPA CONSOLIDADO DE VLANS NA PLANTA ($($vlanResumoMap.Count))")
+[void]$sumSb.AppendLine(" $sDs")
+if ($vlanResumoMap.Count -eq 0) {
+    [void]$sumSb.AppendLine("   Nenhuma VLAN parseada.")
+} else {
+    foreach ($vr in $vlanResumoMap.Values) {
+        $vnStr = ($vr.Nomes | Sort-Object) -join "/"
+        $swStr = ($vr.Switches | Sort-Object) -join ", "
+        [void]$sumSb.AppendLine(("   VLAN {0,-5} | {1,-24} | {2,2} sw | {3}" -f $vr.VlanId, $vnStr, $vr.Switches.Count, $swStr))
+    }
+}
+[void]$sumSb.AppendLine("")
+[void]$sumSb.AppendLine(" 4. ERROS, ALERTAS E DIAGNOSTICOS DE TOPOLOGIA ($($allErrors.Count))")
+[void]$sumSb.AppendLine(" $sDs")
+if ($allErrors.Count -eq 0) {
+    [void]$sumSb.AppendLine("   Nenhum erro ou alerta critico detectado.")
+} else {
+    foreach ($er in $allErrors) {
+        [void]$sumSb.AppendLine(("   [{0,-4}] {1,-20} | {2,-22} | {3} -> {4}" -f $er.Severidade, $er.Switch, $er.CategoriaPt, $er.Alvo, $er.Detalhe))
+    }
+}
+if ($vulnDbOk) {
+    [void]$sumSb.AppendLine("")
+    [void]$sumSb.AppendLine(" 5. RESUMO DE VULNERABILIDADES POR EQUIPAMENTO (TOP RISCO)")
+    [void]$sumSb.AppendLine(" $sDs")
+    $vulnDevsOnly = @($dispositivos | Where-Object { $vulnByDev[$_.Hostname].Total -gt 0 } |
+        Sort-Object @{ Expression = { $vs = $vulnByDev[$_.Hostname]; ($vs.Kev * 1000.0) + ($vs.MaxCvss * 10.0) }; Descending = $true }, Hostname)
+    if ($vulnDevsOnly.Count -eq 0) {
+        [void]$sumSb.AppendLine("   Nenhuma vulnerabilidade confirmada para os firmwares inventariados.")
+    } else {
+        foreach ($vd in $vulnDevsOnly) {
+            $vs = $vulnByDev[$vd.Hostname]
+            [void]$sumSb.AppendLine(("   {0,-22} ({1,-15}) | {2,-24} | CVEs: {3,3} (Crit:{4} High:{5} KEV:{6}) | MaxCVSS: {7:N1} | Top: {8}" -f `
+                $vd.Hostname, $vd.Ip, $vs.OsFw, $vs.Total, $vs.Crit, $vs.High, $vs.Kev, $vs.MaxCvss, $vs.TopCve))
+        }
+    }
+}
+[void]$sumSb.AppendLine("")
+[void]$sumSb.AppendLine($sEq)
+[void]$sumSb.AppendLine(" FIM DO RELATORIO EXECUTIVO - $Planta")
+[void]$sumSb.AppendLine($sEq)
+$summaryTxtContent = $sumSb.ToString()
+$summaryTxtJsonSafe = ConvertTo-SafeJson ([pscustomobject]@{ filename = "Inventory_Summary_$PlantaFile.txt"; content = $summaryTxtContent })
+
+$ArquivoResumoTxt = Join-Path $OutputDir "Inventory_Summary_$PlantaFile.txt"
+if (-not $NoSummaryTxt) {
+    [System.IO.File]::WriteAllText($ArquivoResumoTxt, $summaryTxtContent, (New-Object System.Text.UTF8Encoding($true)))
+}
 
 $plantaHtml   = Html-Encode $Planta
 $txtNomeHtml  = Html-Encode (Split-Path -Leaf $TxtPath)
@@ -2028,10 +2344,28 @@ $html = @"
   .btn-insp-cve:hover { background: #dc2626; color: #fff; }
   table.sortable th[data-sort] { cursor: pointer; user-select: none; }
   table.sortable th[data-sort]:hover { color: var(--accent); }
-  table.sortable th[data-sort].sort-asc::after { content: " ▲"; font-size: 10px; color: var(--accent); }
-  table.sortable th[data-sort].sort-desc::after { content: " ▼"; font-size: 10px; color: var(--accent); }
-  tr.vuln-dev-row { cursor: pointer; }
+  table.sortable th[data-sort].sort-asc::after { content: " \25B2"; font-size: 10px; color: var(--accent); }
+  table.sortable th[data-sort].sort-desc::after { content: " \25BC"; font-size: 10px; color: var(--accent); }
+  tr.vuln-dev-row, tr.vlan-jump-row { cursor: pointer; }
   tr.vuln-dev-row.selected-dev td { background: rgba(239,68,68,0.16) !important; }
+  .head-btn { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .head-btn:hover { border-color: var(--accent); background: var(--panel2); }
+  .map-search-inp { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; font-size: 12px; width: 175px; }
+  .map-search-inp:focus { outline: none; border-color: var(--accent); }
+  .btn-card-locate { margin-left: auto; background: var(--panel2); color: var(--heading); border: 1px solid var(--border); border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .btn-card-locate:hover { background: var(--accent2); color: #fff; border-color: var(--accent); }
+  .btn-export-csv { background: var(--panel2); color: var(--heading); border: 1px solid var(--border); border-radius: 5px; padding: 6px 10px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  .btn-export-csv:hover { border-color: var(--accent); background: var(--accent2); color: #fff; }
+  @media print {
+    body { background: #fff !important; color: #0f172a !important; padding: 0 !important; }
+    .tabs, .map-toolbar, .filters, .lang-switch, .theme-select, .head-btn, .nota, .btn-card-locate, .btn-close-panel { display: none !important; }
+    .tab-pane { display: block !important; page-break-inside: avoid; margin-bottom: 18px; }
+    #tab-raw { display: none !important; }
+    .map-workspace { grid-template-columns: 1fr !important; height: auto !important; min-height: 380px !important; }
+    .map-inspector { display: none !important; }
+    .canvas-viewport { overflow: visible !important; background: #fff !important; }
+    .card, .tbl-wrap, .kpi, .map-shell { border-color: #cbd5e1 !important; background: #fff !important; box-shadow: none !important; }
+  }
   .badge-ap { background: rgba(147,51,234,0.18); color: #a855f7; border: 1px solid rgba(168,85,247,0.5); }
   html[data-theme="navy"] .badge-ap, html[data-theme="oled"] .badge-ap, html[data-theme="slate"] .badge-ap, html[data-theme="cyber"] .badge-ap { color: #d8b4fe; }
 
@@ -2130,12 +2464,14 @@ $html = @"
 <body>
 
 <header>
-  <h1><span data-i18n="title_prefix">Mapa 2D de Rede</span> &mdash; $plantaHtml</h1>
+  <h1><span data-i18n="title_prefix">Mapa 2D de Rede</span> &mdash; $plantaHtml <span class="badge $healthCss" title="Health Score"><span data-i18n="lbl_health_score">Saude</span>: $healthScore/100 (<span data-pt="$healthLblPt" data-en="$healthLblEn">$healthLblPt</span>)</span></h1>
   <div class="head-right">
     <div class="meta">
       <span data-i18n="meta_generated">Gerado em</span> $genDateIso &middot;
       <span data-i18n="meta_source">Fonte</span>: <code>$txtNomeHtml</code> &middot; 100% offline
     </div>
+    <button type="button" class="head-btn" id="btn-export-txt" data-i18n="btn_export_txt">Exportar .TXT</button>
+    <button type="button" class="head-btn" id="btn-print-pdf" data-i18n="btn_print_pdf">Imprimir / PDF</button>
     <select class="theme-select" data-theme-picker aria-label="Theme">
       <option value="navy" data-i18n="thm_navy">Tema: Azul Escuro (NOC)</option>
       <option value="oled" data-i18n="thm_oled">Tema: Escuro Preto (OLED)</option>
@@ -2205,6 +2541,11 @@ $html = @"
         <input type="range" id="rng-spread-y" min="90" max="200" step="10" value="100">
       </div>
 
+      <div class="ctrl-group">
+        <input type="search" id="inp-map-search" class="map-search-inp" list="map-nodes-list" data-i18n-ph="ph_map_search" placeholder="Localizar ativo / IP...">
+        <datalist id="map-nodes-list">$mapNodeDatalistHtml</datalist>
+      </div>
+
       <select id="sel-map-vlan">$vlanMapOptionsHtml</select>
 
       <select id="sel-map-zone">
@@ -2230,6 +2571,7 @@ $html = @"
         <option value="sand" data-i18n="thm_sand">Tema: Claro Cinza Suave</option>
       </select>
 
+      <button type="button" id="btn-export-svg" data-i18n="btn_export_svg">Exportar SVG</button>
       <button type="button" id="btn-reset-layout" data-i18n="btn_reset_pos">Resetar Posicoes</button>
       <button type="button" id="btn-toggle-panel" data-i18n="btn_hide_panel">Ocultar Painel</button>
       <button type="button" id="btn-fullscreen" data-i18n="btn_fullscreen">Tela Cheia</button>
@@ -2290,7 +2632,26 @@ $html = @"
   </div>
 
   <h2 data-i18n="h2_devices">Dispositivos Coletados</h2>
-  <div class="grid">
+  <div class="filters" data-scope="cards-wrap">
+    <select data-filter="zone">
+      <option value="" data-i18n="opt_vzone_all">Todas zonas / tipos</option>
+      <option value="CORE">CORE</option>
+      <option value="IT">IT</option>
+      <option value="OT">OT</option>
+    </select>
+    <select data-filter="hasalert">
+      <option value="" data-i18n="opt_cards_all">Todos os status</option>
+      <option value="1" data-i18n="opt_cards_alerts">Com alertas / err-disabled</option>
+    </select>
+    <select data-filter="hascve">
+      <option value="" data-i18n="opt_kev_all">Todos</option>
+      <option value="1" data-i18n="opt_cards_cves">Com CVEs identificados</option>
+    </select>
+    <input type="search" data-filter="text" data-i18n-ph="ph_cards" placeholder="Filtrar dispositivo por hostname, IP, modelo, serial ou versao...">
+    <button type="button" class="btn-clear" data-i18n="btn_clear">Limpar</button>
+    <span class="filter-info"></span>
+  </div>
+  <div id="cards-wrap" class="grid">
     $($cardsSb.ToString())
   </div>
 </section>
@@ -2372,7 +2733,7 @@ $html = @"
 
   <h3 data-i18n="h3_vlan_map">Mapa Consolidado de VLANs na Planta</h3>
   <div class="tbl-wrap">
-    <table>
+    <table class="filterable">
       <thead><tr>
         <th>VLAN ID</th>
         <th data-i18n="th_names">Nome(s)</th>
@@ -2625,7 +2986,7 @@ $html = @"
     <div class="kpi"><div class="kpi-val">$(if ($cveDb) { $cveDb.NvdTotal } else { '-' })</div><div class="kpi-lbl" data-i18n="vuln_kpi_db">CVEs na base local</div></div>
   </div>
 
-  <p class="vuln-note"><span data-i18n="vuln_disclaimer">Analise baseada no cruzamento do firmware coletado via SSH com a base local de CVEs (NVD + CISA KEV + FIRST EPSS). A correspondencia de versao e conservadora, mas confirme a aplicabilidade de cada CVE no equipamento antes de tratar — algumas vulnerabilidades dependem de funcionalidades/servicos habilitados. Rode <code>Update-CveDatabase.ps1</code> periodicamente para atualizar a base.</span></p>
+  <p class="vuln-note"><span data-i18n="vuln_disclaimer">Analise baseada no cruzamento do firmware coletado via SSH com a base local de CVEs (NVD + CISA KEV + FIRST EPSS). A correspondencia de versao e conservadora, mas confirme a aplicabilidade de cada CVE no equipamento antes de tratar &mdash; algumas vulnerabilidades dependem de funcionalidades/servicos habilitados. Rode <code>Update-CveDatabase.ps1</code> periodicamente para atualizar a base.</span></p>
 
 $vulnBodyHtml
 </section>
@@ -2652,6 +3013,7 @@ $vulnBodyHtml
 
 <!-- GRAFO ESTRUTURADO (USADO PELO MAPA 2D E PELO COPILOT PARA GERAR O 3D) -->
 <script type="application/json" id="topo-data">$topoJsonSafe</script>
+<script type="application/json" id="summary-txt-data">$summaryTxtJsonSafe</script>
 
 <script>
 (function () {
@@ -2680,7 +3042,7 @@ $vulnBodyHtml
       vuln_kpi_crit: "CVSS >= 9.0",
       vuln_kpi_kev: "Exploracao conhecida (KEV)",
       vuln_kpi_db: "CVEs na base local",
-      vuln_disclaimer: "Analise baseada no cruzamento do firmware coletado via SSH com a base local de CVEs (NVD + CISA KEV + FIRST EPSS). A correspondencia de versao e conservadora, mas confirme a aplicabilidade de cada CVE no equipamento antes de tratar — algumas vulnerabilidades dependem de funcionalidades/servicos habilitados. Rode Update-CveDatabase.ps1 periodicamente para atualizar a base.",
+      vuln_disclaimer: "Analise baseada no cruzamento do firmware coletado via SSH com a base local de CVEs (NVD + CISA KEV + FIRST EPSS). A correspondencia de versao e conservadora, mas confirme a aplicabilidade de cada CVE no equipamento antes de tratar \u2014 algumas vulnerabilidades dependem de funcionalidades/servicos habilitados. Rode Update-CveDatabase.ps1 periodicamente para atualizar a base.",
       vuln_no_db: "Base CVE local nao encontrada em cve-db\\. Execute Update-CveDatabase.ps1 uma vez para baixar NVD + CISA KEV + FIRST EPSS.",
       vuln_kev_yes: "Explorado (KEV)",
       opt_sev_all: "Todas severidades",
@@ -2725,7 +3087,18 @@ $vulnBodyHtml
       leg_cve: "Com CVE (modo vermelho)",
       empty_vulns: "Nenhuma vulnerabilidade confirmada para os firmwares inventariados (ou firmware nao identificado).",
       tab_raw: "Dados Brutos (show)",
-      kpi_switches: "Switches coletados",
+      kpi_switches: "Dispositivos coletados",
+      lbl_health_score: "Saude",
+      btn_export_txt: "Exportar .TXT",
+      btn_print_pdf: "Imprimir / PDF",
+      btn_export_svg: "Exportar SVG",
+      btn_export_csv: "Exportar CSV",
+      btn_locate_map: "Ver no Mapa 2D",
+      ph_map_search: "Localizar ativo / IP...",
+      opt_cards_all: "Todos os status",
+      opt_cards_alerts: "Com alertas / err-disabled",
+      opt_cards_cves: "Com CVEs identificados",
+      ph_cards: "Filtrar dispositivo por hostname, IP, modelo, serial ou versao...",
       kpi_links: "Interligacoes porta-a-porta",
       kpi_ports: "Portas conectadas",
       kpi_vlans: "VLANs na planta",
@@ -2903,7 +3276,7 @@ $vulnBodyHtml
       vuln_kpi_crit: "CVSS >= 9.0",
       vuln_kpi_kev: "Known exploited (KEV)",
       vuln_kpi_db: "CVEs in local DB",
-      vuln_disclaimer: "Analysis based on matching collected firmware (via SSH) against the local CVE database (NVD + CISA KEV + FIRST EPSS). Version matching is conservative, but confirm each CVE's applicability on the device before acting — some vulnerabilities depend on enabled features/services. Run Update-CveDatabase.ps1 periodically to refresh the database.",
+      vuln_disclaimer: "Analysis based on matching collected firmware (via SSH) against the local CVE database (NVD + CISA KEV + FIRST EPSS). Version matching is conservative, but confirm each CVE's applicability on the device before acting \u2014 some vulnerabilities depend on enabled features/services. Run Update-CveDatabase.ps1 periodically to refresh the database.",
       vuln_no_db: "Local CVE database not found in cve-db\\. Run Update-CveDatabase.ps1 once to download NVD + CISA KEV + FIRST EPSS.",
       vuln_kev_yes: "Exploited (KEV)",
       opt_sev_all: "All severities",
@@ -2948,7 +3321,18 @@ $vulnBodyHtml
       leg_cve: "Vulnerable / CVE (red mode)",
       empty_vulns: "No confirmed vulnerabilities for the inventoried firmwares (or firmware not identified).",
       tab_raw: "Raw Output (show)",
-      kpi_switches: "Collected switches",
+      kpi_switches: "Collected devices",
+      lbl_health_score: "Health",
+      btn_export_txt: "Export .TXT",
+      btn_print_pdf: "Print / PDF",
+      btn_export_svg: "Export SVG",
+      btn_export_csv: "Export CSV",
+      btn_locate_map: "Locate on 2D Map",
+      ph_map_search: "Locate device / IP...",
+      opt_cards_all: "All statuses",
+      opt_cards_alerts: "With alerts / err-disabled",
+      opt_cards_cves: "With identified CVEs",
+      ph_cards: "Filter device by hostname, IP, model, serial, or firmware...",
       kpi_links: "Port-to-port links",
       kpi_ports: "Connected ports",
       kpi_vlans: "Plant VLANs",
@@ -3159,7 +3543,7 @@ $vulnBodyHtml
 
   function truncate(s, max) {
     if (!s) return '';
-    return s.length > max ? s.substring(0, max - 1) + '…' : s;
+    return s.length > max ? s.substring(0, max - 1) + '\u2026' : s;
   }
 
   // Resolvedor geometrico: NUNCA permite que dois switches/firewalls fiquem sobrepostos
@@ -3521,7 +3905,7 @@ $vulnBodyHtml
       if (n.external) {
         meta.textContent = (n.vlanIds && n.vlanIds.length > 0) ? ('VLANs: ' + n.vlanIds.length) : 'CDP/LLDP Neighbor';
       } else {
-        meta.textContent = n.portsUp + '/' + n.portsTot + ' up · ' + n.vlansCnt + ' VLANs · ' + n.trunksCnt + ' Trk' + (n.alerts > 0 ? (' · !' + n.alerts) : '');
+        meta.textContent = n.portsUp + '/' + n.portsTot + ' up \u00B7 ' + n.vlansCnt + ' VLANs \u00B7 ' + n.trunksCnt + ' Trk' + (n.alerts > 0 ? (' \u00B7 !' + n.alerts) : '');
       }
 
       ng.appendChild(box);
@@ -3533,7 +3917,7 @@ $vulnBodyHtml
       ng.appendChild(meta);
 
       if (highlightCves && n.vulnCount > 0) {
-        var cveTxt = n.vulnCount + ' CVE' + (n.vulnKev > 0 ? (' · ' + n.vulnKev + ' KEV') : '');
+        var cveTxt = n.vulnCount + ' CVE' + (n.vulnKev > 0 ? (' \u00B7 ' + n.vulnKev + ' KEV') : '');
         var cvePill = makePill(cveTxt, NW - 66, -4, n.vulnKev > 0 ? 'cve-pill cve-kev' : 'cve-pill');
         ng.appendChild(cvePill.el);
       }
@@ -3614,11 +3998,14 @@ $vulnBodyHtml
       var ed = edgeDomMap[eid];
       var g = ed.group;
       var vlanMatch = vlanFilter > 0 && (ed.data.vlanIds || []).indexOf(vlanFilter) !== -1;
+      var aNode = nodeById[ed.data.from], bNode = nodeById[ed.data.to];
+      var touchesCve = highlightCves && (((aNode && aNode.vulnCount > 0)) || ((bNode && bNode.vulnCount > 0)));
       g.classList.toggle('selected', eid === selectedEdgeId);
       g.classList.toggle('vlan-hit', vlanMatch);
       var dim = false;
       if (hasSelection && !connectedEdges[eid]) dim = true;
-      if (!hasSelection && vlanFilter > 0 && !vlanMatch) dim = true;
+      else if (highlightCves && !touchesCve) dim = true;
+      else if (!hasSelection && vlanFilter > 0 && !vlanMatch) dim = true;
       g.classList.toggle('dimmed', dim);
     });
   }
@@ -4104,10 +4491,132 @@ $vulnBodyHtml
     document.getElementById('rng-spread-y').value = '100';
     document.getElementById('sel-map-vlan').value = '';
     document.getElementById('sel-map-zone').value = '';
+    var inpSearch = document.getElementById('inp-map-search');
+    if (inpSearch) inpSearch.value = '';
     applySpread();
     resetInspector();
     renderMap();
   });
+
+  // ==================== BUSCA / LOCALIZACAO NO MAPA 2D & EXPORTACOES ====================
+  function locateNodeOnMap(query) {
+    if (!query) return false;
+    var q = query.trim().toLowerCase();
+    if (!q) return false;
+    var found = nodeById[query.trim()];
+    if (!found) {
+      for (var i = 0; i < topo.nodes.length; i++) {
+        var cand = topo.nodes[i];
+        if ((cand.id && cand.id.toLowerCase() === q) || (cand.ip && cand.ip.toLowerCase() === q)) { found = cand; break; }
+      }
+    }
+    if (!found) {
+      for (var j = 0; j < topo.nodes.length; j++) {
+        var c2 = topo.nodes[j];
+        if ((c2.label && c2.label.toLowerCase().indexOf(q) !== -1) || (c2.ip && c2.ip.toLowerCase().indexOf(q) !== -1)) { found = c2; break; }
+      }
+    }
+    if (!found) return false;
+
+    var ovTab = document.querySelector('.tab-btn[data-tab="tab-overview"]');
+    if (ovTab && !ovTab.classList.contains('active')) ovTab.click();
+    if (found._hiddenZone) {
+      document.getElementById('sel-map-zone').value = '';
+      renderMap();
+    }
+    selectNode(found.id);
+    if (viewport) {
+      var targetX = Math.max(0, Math.round((found.x + NW / 2) * zoom - viewport.clientWidth / 2));
+      var targetY = Math.max(0, Math.round((found.y + NH / 2) * zoom - viewport.clientHeight / 2));
+      viewport.scrollTo({ left: targetX, top: targetY, behavior: 'smooth' });
+    }
+    return true;
+  }
+
+  var inpMapSearch = document.getElementById('inp-map-search');
+  if (inpMapSearch) {
+    inpMapSearch.addEventListener('change', function () { locateNodeOnMap(inpMapSearch.value); });
+    inpMapSearch.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); locateNodeOnMap(inpMapSearch.value); }
+    });
+  }
+
+  document.querySelectorAll('[data-locate-node]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var nid = btn.getAttribute('data-locate-node');
+      var shell = document.getElementById('map-shell');
+      if (shell && shell.scrollIntoView) shell.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      locateNodeOnMap(nid);
+    });
+  });
+
+  document.querySelectorAll('tr.vlan-jump-row').forEach(function (row) {
+    row.addEventListener('click', function () {
+      var vid = row.getAttribute('data-vlanid');
+      if (!vid) return;
+      var ovTab = document.querySelector('.tab-btn[data-tab="tab-overview"]');
+      if (ovTab) ovTab.click();
+      var vSel = document.getElementById('sel-map-vlan');
+      if (vSel) { vSel.value = vid; updateHighlights(); }
+      var shell = document.getElementById('map-shell');
+      if (shell && shell.scrollIntoView) shell.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+
+  function triggerBlobDownload(filename, mimeType, contentStr) {
+    var blob = new Blob([contentStr], { type: mimeType });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+  }
+
+  var btnExpTxt = document.getElementById('btn-export-txt');
+  if (btnExpTxt) {
+    btnExpTxt.addEventListener('click', function () {
+      var rawEl = document.getElementById('summary-txt-data');
+      if (!rawEl) return;
+      var payload = JSON.parse(rawEl.textContent);
+      triggerBlobDownload(payload.filename || ('Inventory_Summary_' + plantaName + '.txt'), 'text/plain;charset=utf-8', '\uFEFF' + (payload.content || ''));
+    });
+  }
+
+  var btnPrintPdf = document.getElementById('btn-print-pdf');
+  if (btnPrintPdf) {
+    btnPrintPdf.addEventListener('click', function () { window.print(); });
+  }
+
+  var btnExpSvg = document.getElementById('btn-export-svg');
+  if (btnExpSvg && svg) {
+    btnExpSvg.addEventListener('click', function () {
+      var cs = getComputedStyle(document.documentElement);
+      var clone = svg.cloneNode(true);
+      clone.setAttribute('xmlns', SVG_NS);
+      clone.setAttribute('width', String(canvasW));
+      clone.setAttribute('height', String(canvasH));
+      var bgRect = document.createElementNS(SVG_NS, 'rect');
+      bgRect.setAttribute('x', '0'); bgRect.setAttribute('y', '0');
+      bgRect.setAttribute('width', String(canvasW)); bgRect.setAttribute('height', String(canvasH));
+      bgRect.setAttribute('fill', (cs.getPropertyValue('--canvas-bg') || '#060d18').trim());
+      clone.insertBefore(bgRect, clone.firstChild);
+      var styleEl = document.createElementNS(SVG_NS, 'style');
+      var cssVars = [
+        '--tier-bg','--tier-border','--tier-text','--node-bg','--node-title','--node-sub','--node-meta',
+        '--pill-port-bg','--pill-port-border','--pill-port-txt','--pill-vlan-bg','--pill-vlan-border',
+        '--pill-vlan-txt','--pill-ot-bg','--pill-ot-border'
+      ].map(function (v) { return v + ':' + (cs.getPropertyValue(v) || '').trim() + ';'; }).join('');
+      var pageRules = '';
+      document.querySelectorAll('style').forEach(function (st) { pageRules += st.textContent + '\n'; });
+      styleEl.textContent = ':root, svg {' + cssVars + '}\n' + pageRules;
+      clone.insertBefore(styleEl, clone.firstChild);
+      var xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+      triggerBlobDownload('NetworkMap_' + (plantaName || 'Topology') + '.svg', 'image/svg+xml;charset=utf-8', xml);
+    });
+  }
   document.getElementById('btn-fullscreen').addEventListener('click', function () {
     var shell = document.getElementById('map-shell');
     if (document.fullscreenElement === shell) {
@@ -4194,7 +4703,7 @@ $vulnBodyHtml
       else if (v) { filters[k] = v; }
     });
 
-    var items = scope.querySelectorAll('table.filterable tbody tr[data-switch], details.raw-item');
+    var items = scope.querySelectorAll('table.filterable tbody tr[data-switch], details.raw-item, div.filterable-card');
     var shown = 0, total = items.length;
     var devShown = 0, devTotal = 0, cveShown = 0, cveTotal = 0;
     var isVulnScope = (scopeId === 'tab-vulns');
@@ -4206,11 +4715,14 @@ $vulnBodyHtml
       var ok = true;
       for (var fk in filters) {
         if (fk === 'switch') {
-          var swMatch = (item.getAttribute('data-switch') === filters[fk]) || (item.getAttribute('data-peer') === filters[fk]);
+          var multiSw = item.getAttribute('data-switches') || '';
+          var swMatch = (item.getAttribute('data-switch') === filters[fk]) ||
+                        (item.getAttribute('data-peer') === filters[fk]) ||
+                        (multiSw.indexOf('|' + filters[fk] + '|') !== -1);
           if (!swMatch) { ok = false; break; }
         } else if (fk === 'zone') {
           if (!matchZoneFilter(item, filters[fk])) { ok = false; break; }
-        } else if (item.getAttribute('data-' + fk) !== filters[fk]) {
+        } else if (item.hasAttribute('data-' + fk) && item.getAttribute('data-' + fk) !== filters[fk]) {
           ok = false; break;
         }
       }
@@ -4231,8 +4743,8 @@ $vulnBodyHtml
     if (info) {
       if (isVulnScope) {
         info.textContent = (currentLang === 'en')
-          ? ('Showing ' + devShown + '/' + devTotal + ' dev · ' + cveShown + '/' + cveTotal + ' CVE(s)')
-          : ('Exibindo ' + devShown + '/' + devTotal + ' equip. · ' + cveShown + '/' + cveTotal + ' CVE(s)');
+          ? ('Showing ' + devShown + '/' + devTotal + ' dev \u00B7 ' + cveShown + '/' + cveTotal + ' CVE(s)')
+          : ('Exibindo ' + devShown + '/' + devTotal + ' equip. \u00B7 ' + cveShown + '/' + cveTotal + ' CVE(s)');
       } else {
         info.textContent = I18N[currentLang].count_fmt(shown, total);
       }
@@ -4329,6 +4841,31 @@ $vulnBodyHtml
     });
   });
 
+  function exportScopeCsv(bar) {
+    var scopeId = bar.getAttribute('data-scope');
+    var scope = document.getElementById(scopeId);
+    if (!scope) return;
+    var tables = scope.querySelectorAll('table');
+    if (!tables.length) return;
+    var lines = [];
+    function csvEsc(val) {
+      var s = (val || '').replace(/\s+/g, ' ').trim();
+      if (/^[=+\-@]/.test(s)) { s = "'" + s; } // Previne CSV Formula Injection no Excel
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    tables.forEach(function (tbl, idx) {
+      if (idx > 0) lines.push('');
+      var ths = Array.prototype.slice.call(tbl.querySelectorAll('thead th')).map(function (th) { return csvEsc(th.textContent); });
+      if (ths.length) lines.push(ths.join(','));
+      tbl.querySelectorAll('tbody tr').forEach(function (tr) {
+        if (tr.hidden || tr.querySelector('td.empty')) return;
+        var tds = Array.prototype.slice.call(tr.querySelectorAll('td')).map(function (td) { return csvEsc(td.textContent); });
+        if (tds.length) lines.push(tds.join(','));
+      });
+    });
+    triggerBlobDownload((plantaName || 'Report') + '_' + scopeId + '.csv', 'text/csv;charset=utf-8', '\uFEFF' + lines.join('\r\n'));
+  }
+
   document.querySelectorAll('.filters').forEach(function (bar) {
     bar.querySelectorAll('[data-filter]').forEach(function (el) {
       el.addEventListener('input', function () { applyFilter(bar); });
@@ -4340,6 +4877,17 @@ $vulnBodyHtml
         bar.querySelectorAll('[data-filter]').forEach(function (el) { el.value = ''; });
         applyFilter(bar);
       });
+    }
+    var scopeEl = document.getElementById(bar.getAttribute('data-scope') || '');
+    if (scopeEl && scopeEl.querySelector('table')) {
+      var csvBtn = document.createElement('button');
+      csvBtn.type = 'button';
+      csvBtn.className = 'btn-export-csv';
+      csvBtn.setAttribute('data-i18n', 'btn_export_csv');
+      csvBtn.textContent = I18N[currentLang].btn_export_csv || 'Export CSV';
+      csvBtn.addEventListener('click', function () { exportScopeCsv(bar); });
+      var infoSp = bar.querySelector('.filter-info');
+      if (infoSp) bar.insertBefore(csvBtn, infoSp); else bar.appendChild(csvBtn);
     }
   });
 
@@ -4372,8 +4920,11 @@ $vulnBodyHtml
 </html>
 "@
 
-Set-Content -LiteralPath $ArquivoHtml -Value $html -Encoding UTF8
+[System.IO.File]::WriteAllText($ArquivoHtml, $html, (New-Object System.Text.UTF8Encoding($true)))
 
 Write-Host "HTML gerado: $ArquivoHtml" -ForegroundColor Green
-Write-Host ("Resumo: {0} switch(es) | {1} interligacao(oes) | {2} porta(s) | {3} VLAN(s) | {4} trunk(s) | {5} erro(s)/alerta(s) | {6} log(s)" -f `
-    $dispositivos.Count, $physLinksMap.Count, $allPorts.Count, $vlanResumoMap.Count, $allTrunks.Count, $allErrors.Count, $allLogs.Count)
+if (-not $NoSummaryTxt) {
+    Write-Host "Resumo TXT : $ArquivoResumoTxt" -ForegroundColor Green
+}
+Write-Host ("Resumo: {0} ativo(s) | {1} interligacao(oes) | {2} porta(s) | {3} VLAN(s) | {4} trunk(s) | {5} erro(s)/alerta(s) | {6} CVE(s) | Saude: {7}/100" -f `
+    $dispositivos.Count, $physLinksMap.Count, $allPorts.Count, $vlanResumoMap.Count, $allTrunks.Count, $allErrors.Count, $allVulns.Count, $healthScore)
